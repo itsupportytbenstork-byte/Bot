@@ -749,7 +749,7 @@ def sec_embed(guild):
         "dangerous role-permission edits are undone • mass channel/role creation counted as nuking."))
     e.add_field(name="🔴 Strict (strongest)", inline=False, value=(
         f"**Even admins** lose their **top {gc['sec_strip']}–5 roles + get warned** for unauthorised role changes, "
-        "permission edits or bot adds (5 roles on a repeat) • only the owner.whitelist/allowed roles may touch roles • "
+        "permission edits or bot adds (5 roles on a repeat) • only the owner/whitelisted role/allowed roles may touch roles • "
         "nuke = 2 actions → roles stripped + ban • raid = 50% threshold, 3× lock, raiders BANNED, accounts <1 day old "
         "kicked • spam/mention/invite filters on (mods and admins are exempt) with 10-min timeouts, duplicate-spam detection."))
     e.set_footer(text="Only the server owner / bot owner can change the level. The owner, this bot and .whitelist "
@@ -843,7 +843,7 @@ async def bot_add_guard(guild, new_bot):
     if not actor_id or is_trusted(guild, actor_id):
         return False
     try:
-        await new_bot.kick(reason="Security: bots may only be added by the owner.whitelist")
+        await new_bot.kick(reason="Security: bots may only be added by the owner/whitelisted role")
     except discord.HTTPException:
         return False
     note = await sec_punish(guild, guild.get_member(actor_id), f"Added the bot {new_bot} without permission")
@@ -1989,7 +1989,7 @@ CAT_LABELS = {"moderation": "🛡️ Moderation", "economy": "💰 Economy",
 async def help_cmd(i):
     """Show every command"""
     e = discord.Embed(title="📖 Commands", color=discord.Color.blurple(),
-                      description=f"Every command works as `{i.prefix}name` **and** `/name`. "
+                      description=f"Staff commands use `{i.prefix}name` only; others also work as `/name`. "
                                   f"Shortcuts are shown after the `/` — e.g. `{i.prefix}blackjack/bj`.")
     for key, label in CAT_LABELS.items():
         items = []
@@ -2025,7 +2025,7 @@ async def setting(i: discord.Interaction):
     e = discord.Embed(title="⚙️ Server Settings", color=discord.Color.blurple())
     e.add_field(name="Prefix", value=f"`{g['prefix']}`")
     e.add_field(name="Log channel", value=log_ch)
-    e.add_field(name="Whitelisted users", value=str(len(g["whitelist"])))
+    e.add_field(name="Whitelisted roles", value=str(len(g["whitelist_roles"])))
     e.add_field(name="Raid lockdown", value="🔒 ON" if raid_on else "🔓 OFF")
     e.add_field(name="Role panels", value=str(len(g.get("panels", {}))))
     e.set_footer(text="Use .setprefix, .setlogs, .whitelist, .raidmode to change these.")
