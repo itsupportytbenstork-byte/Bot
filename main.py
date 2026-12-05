@@ -24,7 +24,9 @@ load_dotenv()
 TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
 
 # ====================================================================
-# DATA FILES (4 files, all auto-created next to bot.py)
+# DATA FILES (6 files, all auto-created next to main.py)
+#   backups.json     -> saved server templates (.setup / .load / .start)
+#   triggers.json    -> triggers + who may use them
 #   config.json      -> numbers you can tweak by hand (limits, payouts, mute times)
 #   settings.json    -> per-server settings set by commands (prefix, welcome, shop, /ntc ...)
 #   economy.json     -> coins, XP, timers
@@ -33,14 +35,26 @@ TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
 # only when something changed.
 # ====================================================================
 FILES = {"config": "config.json", "settings": "settings.json",
-         "economy": "economy.json", "moderation": "moderation.json"}
+         "economy": "economy.json", "moderation": "moderation.json",
+         "backups": "backups.json", "triggers": "triggers.json"}
 
 
 def _read(path):
+    """Missing file -> {}. A file that can't be parsed is renamed to *.broken.json (never overwritten)."""
+    if not os.path.exists(path):
+        return {}
     try:
         with open(path, "r") as f:
-            return json.load(f)
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        raise ValueError("not a JSON object")
     except Exception:
+        try:
+            os.replace(path, path.replace(".json", ".broken.json"))
+            print(f"WARNING: {path} was unreadable, kept as {path.replace('.json', '.broken.json')}")
+        except OSError:
+            pass
         return {}
 
 
@@ -129,6 +143,8 @@ _moderation = _read(FILES["moderation"])
 for _gid, _w in _moderation.get("warns", {}).items():
     cfg.setdefault(_gid, {})["warns"] = _w
 ml = _moderation.get("modlog", {})        # /modlogs history
+backups_db = _read(FILES["backups"])      # code -> saved server template
+triggers_db = _read(FILES["triggers"])    # guild id -> {allowed_roles, allowed_users, items}
 for _g in cfg.values():  # default prefix is now "."
     if isinstance(_g, dict) and _g.get("prefix") == "!":
         _g["prefix"] = "."
@@ -161,7 +177,9 @@ def _snapshot():
             warns_[gid] = g["warns"]
     return {FILES["settings"]: json.dumps(settings, indent=1),
             FILES["economy"]: json.dumps(economy, indent=1),
-            FILES["moderation"]: json.dumps({"warns": warns_, "modlog": ml}, indent=1)}
+            FILES["moderation"]: json.dumps({"warns": warns_, "modlog": ml}, indent=1),
+            FILES["backups"]: json.dumps(backups_db, indent=1),
+            FILES["triggers"]: json.dumps(triggers_db, indent=1)}
 
 
 def _write_texts(texts):
@@ -485,6 +503,21 @@ async def is_bot_owner(user):
         return await bot.is_owner(user)
     except Exception:
         return user.id in owner_ids()
+
+
+def _owner_has_permissions(**perms):
+    """Like commands.has_permissions, but the bot owner always passes (even with only Administrator)."""
+    async def predicate(ctx):
+        if ctx.author.id in owner_ids():
+            return True
+        missing = [n for n, v in perms.items() if getattr(ctx.permissions, n) != v]
+        if not missing:
+            return True
+        raise commands.MissingPermissions(missing)
+    return commands.check(predicate)
+
+
+commands.has_permissions = _owner_has_permissions
 
 
 def is_trusted(guild, uid):
@@ -1510,7 +1543,7 @@ def can_act(i, target):
     me = i.guild.me
     if target.id in (i.user.id, i.guild.owner_id, me.id):
         return False
-    if i.user.id != i.guild.owner_id and target.top_role >= i.user.top_role:
+    if i.user.id != i.guild.owner_id and i.user.id not in owner_ids() and target.top_role >= i.user.top_role:
         return False
     return target.top_role < me.top_role
 
@@ -1785,7 +1818,7 @@ async def cwarn(i: discord.Interaction, member: discord.Member, number: Optional
     await log(i.guild, "🧽 Warnings cleared", f"{member} by {i.user.mention}")
 
 
-@pcmd("purge", "moderation", aliases=["clear", "c"])
+@pcmd("purge", "moderation", aliases=["clear"])
 @commands.has_permissions(manage_messages=True)
 async def purge(i: discord.Interaction, amount: commands.Range[int, 1, 100]):
     """Delete the last N messages in this channel"""
@@ -1982,7 +2015,8 @@ async def setprefix(i: discord.Interaction, prefix: str):
 
 # ---------- Help ----------
 CAT_LABELS = {"moderation": "🛡️ Moderation", "economy": "💰 Economy",
-              "fun": "🎮 Fun & games", "levels": "📈 Levels & messages", "utility": "🧰 Utility"}
+              "fun": "🎮 Fun & games", "levels": "📈 Levels & messages", "utility": "🧰 Utility",
+              "backup": "💾 Backup", "triggers": "⚡ Triggers"}
 
 
 @pcmd("help", "utility", aliases=["h", "commands"])
@@ -2161,6 +2195,9 @@ async def on_message(message):
             return
     except discord.HTTPException:
         pass
+
+    if await run_trigger(message):
+        return
 
     # XP for the leveling system (xp_per_message every xp_cooldown_seconds)
     xp_key = (message.guild.id, message.author.id)
@@ -2840,7 +2877,7 @@ async def _role_change(ctx, member, role_name, add):
             return await ctx.send("Which one did you mean? " + ", ".join(f"`{r.name}`" for r in matches)
                                   + "\nType a bit more of the name.")
         return await ctx.send(f"❌ I couldn't find a role like `{role_name[:50]}`.")
-    owner = ctx.author.id == ctx.guild.owner_id
+    owner = ctx.author.id == ctx.guild.owner_id or ctx.author.id in owner_ids()
     if role.managed or role.is_default():
         return await ctx.send("That role can't be given or removed manually.")
     if role >= ctx.guild.me.top_role or (not owner and role >= ctx.author.top_role):
@@ -5927,8 +5964,543 @@ async def on_ready():
     print(f"Logged in as {bot.user}")
 
 
+# ====================================================================
+# BACKUPS (.setup  .load  .start)  — server owner / bot owner only
+# ====================================================================
+BACKUP_PARTS = {"role_perms": "🎭 Role permissions",
+                "channel_perms": "💬 Channel permissions",
+                "category_perms": "📂 Category permissions",
+                "sync": "🔗 Sync (channels that follow their category)"}
+_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # no 0/O/1/I, easy to read out
+BACKUP_REASON = "Backup restore"
+pending_loads = {}                                     # guild id -> {"code", "user", "t"}
+_restoring = set()
+
+
+def _check(allowed):
+    async def predicate(ctx):
+        if ctx.guild and allowed(ctx.guild, ctx.author):
+            return True
+        raise commands.MissingPermissions(["owner"])
+    return commands.check(predicate)
+
+
+def _owner_level(guild, member):
+    return member.id == guild.owner_id or member.id in owner_ids()
+
+
+backup_only = _check(_owner_level)
+
+
+def new_backup_code():
+    while True:
+        code = "".join(random.choice(_CODE_CHARS) for _ in range(6))
+        if code not in backups_db:
+            return code
+
+
+def _ow_dump(ch):
+    out = []
+    for target, ow in ch.overwrites.items():
+        allow, deny = ow.pair()
+        if isinstance(target, discord.Role):
+            out.append({"t": "role", "id": target.id, "name": target.name, "allow": allow.value, "deny": deny.value})
+        else:
+            out.append({"t": "member", "id": target.id, "allow": allow.value, "deny": deny.value})
+    return out
+
+
+def _ow_build(guild, items, rolemap):
+    out = {}
+    for o in items or []:
+        if o["t"] == "role":
+            if o.get("name") == "@everyone":
+                target = guild.default_role
+            else:
+                target = rolemap.get(o["id"]) or discord.utils.get(guild.roles, name=o["name"])
+        else:
+            target = guild.get_member(o["id"])
+        if target is not None:
+            out[target] = discord.PermissionOverwrite.from_pair(discord.Permissions(o["allow"]),
+                                                                discord.Permissions(o["deny"]))
+    return out
+
+
+def make_backup(guild, parts, user_id):
+    roles = []
+    for r in sorted(guild.roles, key=lambda r: r.position):
+        if r.is_default() or r.managed:
+            continue
+        d = {"id": r.id, "name": r.name, "color": r.color.value, "hoist": r.hoist,
+             "mentionable": r.mentionable, "position": r.position}
+        if "role_perms" in parts:
+            d["perms"] = r.permissions.value
+        roles.append(d)
+    cats = []
+    for c in guild.categories:
+        d = {"id": c.id, "name": c.name, "position": c.position}
+        if "category_perms" in parts:
+            d["ow"] = _ow_dump(c)
+        cats.append(d)
+    chans = []
+    for c in guild.channels:
+        if isinstance(c, discord.CategoryChannel):
+            continue
+        d = {"id": c.id, "name": c.name, "type": c.type.name, "position": c.position,
+             "category": c.category.name if c.category else None,
+             "topic": getattr(c, "topic", None), "nsfw": getattr(c, "nsfw", False),
+             "slowmode": getattr(c, "slowmode_delay", 0),
+             "bitrate": getattr(c, "bitrate", None), "user_limit": getattr(c, "user_limit", None)}
+        if "channel_perms" in parts:
+            d["ow"] = _ow_dump(c)
+        if "sync" in parts:
+            d["synced"] = bool(c.category and c.permissions_synced)
+        chans.append(d)
+    b = {"guild_id": guild.id, "guild_name": guild.name, "created": int(time.time()), "by": user_id,
+         "parts": sorted(parts), "roles": roles, "categories": cats, "channels": chans}
+    if "role_perms" in parts:
+        b["everyone_perms"] = guild.default_role.permissions.value
+    return b
+
+
+def backup_plan(guild, b):
+    top = guild.me.top_role
+    keep_roles = {r["name"] for r in b["roles"]}
+    del_roles = [r for r in guild.roles if not r.is_default() and not r.managed and r < top
+                 and r.name not in keep_roles]
+    have_roles = {r.name for r in guild.roles}
+    new_roles = [r["name"] for r in b["roles"] if r["name"] not in have_roles]
+    need = collections.Counter([("category", c["name"]) for c in b["categories"]]
+                               + [(c["type"], c["name"]) for c in b["channels"]])
+    seen = collections.Counter()
+    del_ch = []
+    for c in guild.channels:
+        k = (c.type.name, c.name)
+        seen[k] += 1
+        if seen[k] > need[k]:
+            del_ch.append(c)
+    new_ch = [f"{k[1]}" for k in need if seen[k] == 0]
+    kept = sum(min(seen[k], need[k]) for k in need)
+    return del_roles, new_roles, del_ch, new_ch, kept
+
+
+def _list(items, limit=900):
+    text = ", ".join(items) or "—"
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+async def backup_restore(guild, b, invoker, src_channel):
+    me, top = guild.me, guild.me.top_role
+    errors = []
+    st = collections.Counter()
+
+    async def attempt(coro, what):
+        try:
+            return True, await coro
+        except Exception as ex:                 # one bad item must never stop the whole restore
+            errors.append(f"{what}: {(getattr(ex, 'text', None) or str(ex))[:80]}")
+            return False, None
+
+    # ---- roles ----
+    by_name = collections.defaultdict(list)
+    for r in guild.roles:
+        if not r.is_default():
+            by_name[r.name].append(r)
+    keep_names = {r["name"] for r in b["roles"]}
+    for r in list(guild.roles):
+        if r.is_default() or r.managed or r >= top or r.name in keep_names:
+            continue
+        ok, _ = await attempt(r.delete(reason=BACKUP_REASON), f"role {r.name}")
+        st["roles_deleted"] += ok
+    if b.get("everyone_perms") is not None:
+        await attempt(guild.default_role.edit(permissions=discord.Permissions(b["everyone_perms"]),
+                                              reason=BACKUP_REASON), "@everyone")
+    rolemap, used = {}, set()
+    for rd in sorted(b["roles"], key=lambda r: r["position"]):
+        kw = {"color": discord.Color(rd["color"]), "hoist": rd["hoist"], "mentionable": rd["mentionable"]}
+        if "perms" in rd:
+            kw["permissions"] = discord.Permissions(rd["perms"])
+        pool = [r for r in by_name.get(rd["name"], []) if r.id not in used]
+        role = None
+        if pool:
+            role = pool[0]
+            used.add(role.id)
+            if not role.managed and role < top:
+                ok, _ = await attempt(role.edit(reason=BACKUP_REASON, **kw), f"role {rd['name']}")
+                st["roles_updated"] += ok
+        else:
+            ok, role = await attempt(guild.create_role(name=rd["name"], reason=BACKUP_REASON, **kw),
+                                     f"role {rd['name']}")
+            if role:
+                used.add(role.id)
+                st["roles_created"] += 1
+        if role:
+            rolemap[rd["id"]] = role
+    ordered = [rolemap[rd["id"]] for rd in sorted(b["roles"], key=lambda r: r["position"])
+               if rd["id"] in rolemap and not rolemap[rd["id"]].managed and rolemap[rd["id"]] < top]
+    if ordered and hasattr(guild, "edit_role_positions"):
+        pos = {r: min(n + 1, max(top.position - 1, 1)) for n, r in enumerate(ordered)}
+        await attempt(guild.edit_role_positions(pos, reason=BACKUP_REASON), "role order")
+
+    # ---- channels: delete what is not in the backup ----
+    need = collections.Counter([("category", c["name"]) for c in b["categories"]]
+                               + [(c["type"], c["name"]) for c in b["channels"]])
+    seen = collections.Counter()
+    avail = collections.defaultdict(list)
+    later = []
+    for c in list(guild.channels):
+        k = (c.type.name, c.name)
+        seen[k] += 1
+        if seen[k] <= need[k]:
+            avail[k].append(c)
+        elif src_channel is not None and c.id == src_channel.id:
+            later.append(c)                      # the channel the command was typed in goes last
+        else:
+            ok, _ = await attempt(c.delete(reason=BACKUP_REASON), f"channel #{c.name}")
+            st["ch_deleted"] += ok
+
+    # ---- categories ----
+    catmap = {}
+    for cd in sorted(b["categories"], key=lambda c: c["position"]):
+        cat = avail[("category", cd["name"])].pop(0) if avail[("category", cd["name"])] else None
+        ow = _ow_build(guild, cd["ow"], rolemap) if "ow" in cd else None
+        if cat:
+            kw = {"position": cd["position"]}
+            if ow is not None:
+                kw["overwrites"] = ow
+            ok, _ = await attempt(cat.edit(reason=BACKUP_REASON, **kw), f"category {cd['name']}")
+            st["ch_updated"] += ok
+        else:
+            kw = {"overwrites": ow} if ow else {}
+            ok, cat = await attempt(guild.create_category(cd["name"], position=cd["position"],
+                                                          reason=BACKUP_REASON, **kw), f"category {cd['name']}")
+            st["ch_created"] += ok
+        if cat and cd["name"] not in catmap:
+            catmap[cd["name"]] = cat
+
+    # ---- channels ----
+    creators = {"text": guild.create_text_channel, "news": guild.create_text_channel,
+                "voice": guild.create_voice_channel, "stage_voice": guild.create_stage_channel,
+                "forum": guild.create_forum}
+    for cd in sorted(b["channels"], key=lambda c: (c.get("category") or "", c["position"])):
+        k = (cd["type"], cd["name"])
+        ch = avail[k].pop(0) if avail[k] else None
+        cat = None
+        if cd.get("category"):
+            cat = catmap.get(cd["category"])
+            if cat is None:
+                ok, cat = await attempt(guild.create_category(cd["category"], reason=BACKUP_REASON),
+                                        f"category {cd['category']}")
+                if cat:
+                    catmap[cd["category"]] = cat
+        synced = bool(cd.get("synced") and cat is not None)
+        ow = _ow_build(guild, cd["ow"], rolemap) if "ow" in cd else None
+        t = cd["type"]
+        kw = {}
+        if t in ("text", "news", "forum"):
+            kw.update(topic=cd.get("topic"), nsfw=bool(cd.get("nsfw")), slowmode_delay=cd.get("slowmode") or 0)
+        elif t == "voice":
+            if cd.get("bitrate"):
+                kw["bitrate"] = min(cd["bitrate"], guild.bitrate_limit)
+            kw["user_limit"] = cd.get("user_limit") or 0
+        elif t == "stage_voice":
+            kw["topic"] = cd.get("topic") or cd["name"]
+        if ch:
+            e = dict(kw, position=cd["position"])
+            if cat is not None:
+                e["category"] = cat
+            if ow is not None and not synced:
+                e["overwrites"] = ow
+            ok, _ = await attempt(ch.edit(reason=BACKUP_REASON, **e), f"#{cd['name']}")
+            st["ch_updated"] += ok
+        elif t in creators:
+            e = {x: v for x, v in kw.items() if v is not None}
+            if cat is not None:
+                e["category"] = cat
+            if ow is not None and not synced:
+                e["overwrites"] = ow
+            ok, ch = await attempt(creators[t](cd["name"], reason=BACKUP_REASON, **e), f"#{cd['name']}")
+            st["ch_created"] += ok
+        if ch and synced:
+            await attempt(ch.edit(sync_permissions=True, reason=BACKUP_REASON), f"sync #{cd['name']}")
+    for c in later:
+        ok, _ = await attempt(c.delete(reason=BACKUP_REASON), f"channel #{c.name}")
+        st["ch_deleted"] += ok
+
+    e = discord.Embed(title=f"✅ Backup {b['code']} loaded in {guild.name}", color=discord.Color.green())
+    e.add_field(name="Roles", value=f"created {st['roles_created']} • updated {st['roles_updated']} • "
+                                    f"deleted {st['roles_deleted']}", inline=False)
+    e.add_field(name="Channels", value=f"created {st['ch_created']} • updated {st['ch_updated']} • "
+                                       f"deleted {st['ch_deleted']}", inline=False)
+    if errors:
+        e.add_field(name=f"⚠️ {len(errors)} problems", inline=False,
+                    value=_list(errors[:8], 1000) + ("\n(my role must be above the roles/channels I touch)"))
+    return e
+
+
+class BackupSetupView(discord.ui.View):
+    def __init__(self, ctx):
+        super().__init__(timeout=180)
+        self.ctx = ctx
+        self.parts = set(BACKUP_PARTS)
+        self.sel = discord.ui.Select(
+            placeholder="What permissions to save?", min_values=0, max_values=len(BACKUP_PARTS),
+            options=[discord.SelectOption(label=l, value=k, default=True) for k, l in BACKUP_PARTS.items()])
+        self.sel.callback = self._pick
+        self.add_item(self.sel)
+
+    async def interaction_check(self, i: discord.Interaction):
+        if i.user.id != self.ctx.author.id:
+            await i.response.send_message("Run `.setup` yourself to use this.", ephemeral=True)
+            return False
+        return True
+
+    async def _pick(self, i: discord.Interaction):
+        self.parts = set(self.sel.values)
+        await i.response.defer()
+
+    @discord.ui.button(label="Create backup", style=discord.ButtonStyle.green, row=1)
+    async def create(self, i: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await i.response.edit_message(content="⏳ Saving the backup...", embed=None, view=None)
+        b = make_backup(i.guild, self.parts, i.user.id)
+        b["code"] = new_backup_code()
+        backups_db[b["code"]] = b
+        mark_dirty()
+        await asyncio.to_thread(_write_texts, _snapshot())
+        e = discord.Embed(title=f"💾 Backup saved — code `{b['code']}`", color=discord.Color.green())
+        e.add_field(name="Saved", inline=False,
+                    value=f"{len(b['roles'])} roles • {len(b['categories'])} categories • {len(b['channels'])} channels\n"
+                          + (", ".join(BACKUP_PARTS[p] for p in b["parts"]) or "structure only, no permissions"))
+        e.set_footer(text=f"Restore with .load {b['code']} then .start")
+        await i.edit_original_response(content=None, embed=e)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
+    async def cancel(self, i: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await i.response.edit_message(content="Cancelled.", embed=None, view=None)
+
+
+@bot.command(name="setup", extras={"cat": "backup"}, help="Create a backup of this server (asks what to save)")
+@backup_only
+async def backup_setup(ctx):
+    e = discord.Embed(title="💾 Create a backup", color=discord.Color.blurple(),
+                      description="Roles, categories and channels (names, order, topics...) are always saved.\n"
+                                  "Pick which **permissions** to save too, then press **Create backup**.")
+    await ctx.send(embed=e, view=BackupSetupView(ctx))
+
+
+@bot.command(name="load", extras={"cat": "backup"}, help="Preview a backup: .load CODE (no code = list)")
+@backup_only
+async def backup_load(ctx, code: Optional[str] = None):
+    if code is None:
+        mine = sorted((b for b in backups_db.values() if b["guild_id"] == ctx.guild.id),
+                      key=lambda b: b["created"], reverse=True)
+        if not mine:
+            return await ctx.send(f"No backups for this server yet. Use `{ctx.clean_prefix}setup` to make one.")
+        lines = [f"`{b['code']}` — <t:{b['created']}:f> • {len(b['roles'])} roles, {len(b['channels'])} channels"
+                 for b in mine[:15]]
+        return await ctx.send("**Backups for this server**\n" + "\n".join(lines)
+                              + f"\nUse `{ctx.clean_prefix}load CODE` to preview one.")
+    b = backups_db.get(code.upper().strip())
+    if not b:
+        return await ctx.send("❌ No backup with that code.")
+    del_roles, new_roles, del_ch, new_ch, kept = backup_plan(ctx.guild, b)
+    e = discord.Embed(title=f"📦 Backup `{b['code']}` from {b['guild_name']}", color=discord.Color.orange(),
+                      description=f"Saved <t:{b['created']}:f>. This is only a **preview**, nothing changed yet.")
+    e.add_field(name=f"🗑️ Roles that will be deleted ({len(del_roles)})", inline=False,
+                value=_list([r.name for r in del_roles]))
+    e.add_field(name=f"🗑️ Channels that will be gone ({len(del_ch)})", inline=False,
+                value=_list([f"#{c.name}" for c in del_ch]))
+    e.add_field(name=f"➕ Roles to create ({len(new_roles)})", inline=False, value=_list(new_roles))
+    e.add_field(name=f"➕ Channels to create ({len(new_ch)})", inline=False, value=_list(new_ch))
+    e.add_field(name="🔁 Kept and updated", value=f"{kept} channels", inline=False)
+    e.set_footer(text=f"Type {ctx.clean_prefix}start within 15 minutes to apply it.")
+    pending_loads[ctx.guild.id] = {"code": b["code"], "user": ctx.author.id, "t": time.time()}
+    await ctx.send(embed=e)
+
+
+@bot.command(name="start", extras={"cat": "backup"}, help="Apply the backup you previewed with .load")
+@backup_only
+async def backup_start(ctx):
+    p = pending_loads.get(ctx.guild.id)
+    if not p or p["user"] != ctx.author.id or time.time() - p["t"] > 900:
+        return await ctx.send(f"Preview a backup first with `{ctx.clean_prefix}load CODE`.")
+    b = backups_db.get(p["code"])
+    if not b:
+        return await ctx.send("That backup no longer exists.")
+    if ctx.guild.id in _restoring:
+        return await ctx.send("A restore is already running.")
+    pending_loads.pop(ctx.guild.id, None)
+    _restoring.add(ctx.guild.id)
+    await ctx.send(f"🚀 Loading backup `{b['code']}`... I'll message you when it's done.")
+    try:
+        e = await backup_restore(ctx.guild, b, ctx.author, ctx.channel)
+    except Exception as ex:
+        traceback.print_exc()
+        e = discord.Embed(title="❌ Restore stopped", description=str(ex)[:1000], color=discord.Color.red())
+    finally:
+        _restoring.discard(ctx.guild.id)
+    for dest in (ctx.channel, ctx.author):
+        try:
+            await dest.send(embed=e)
+        except discord.HTTPException:
+            pass
+
+
+# ====================================================================
+# TRIGGERS (.c tri  .tri setting  .tri status) — a message that is exactly ;-;name  ?name  or $name
+# ====================================================================
+TRIGGER_SYMBOLS = (";-;", "?", "$")
+MAX_TRIGGERS = 25
+
+
+def tg(gid):
+    g = triggers_db.setdefault(str(gid), {})
+    g.setdefault("allowed_roles", [])
+    g.setdefault("allowed_users", [])
+    g.setdefault("items", {})
+    return g
+
+
+def can_use_triggers(guild, member):
+    """Only the bot owner, unless .tri setting allowed more roles / people."""
+    if member.id in owner_ids():
+        return True
+    g = tg(guild.id)
+    return member.id in g["allowed_users"] or bool({r.id for r in member.roles} & set(g["allowed_roles"]))
+
+
+trigger_user = _check(can_use_triggers)
+
+
+def _short(text, n=60):
+    text = text.replace("\n", " ")
+    return text if len(text) <= n else text[:n - 3] + "..."
+
+
+async def run_trigger(message):
+    txt = message.content.strip().lower()
+    if not txt.startswith(TRIGGER_SYMBOLS):
+        return False
+    item = tg(message.guild.id)["items"].get(txt)
+    if not item or not can_use_triggers(message.guild, message.author):
+        return False
+    out = (item["response"].replace("{mention}", message.author.mention)
+           .replace("{user}", message.author.display_name).replace("{server}", message.guild.name))
+    try:
+        await message.channel.send(out, allowed_mentions=discord.AllowedMentions(users=[message.author]))
+    except discord.HTTPException:
+        pass
+    return True
+
+
+@bot.group(name="c", invoke_without_command=True, extras={"cat": "triggers"}, help="Create things: .c tri")
+@trigger_user
+async def c_group(ctx):
+    await ctx.send(f"Usage: `{ctx.clean_prefix}c tri $name reply text`", delete_after=15)
+
+
+@c_group.command(name="tri", aliases=["trigger"], help="Create a trigger: .c tri $name reply text")
+@trigger_user
+async def c_tri(ctx, trigger: str, *, response: str):
+    key = trigger.strip().lower()
+    if not key.startswith(TRIGGER_SYMBOLS) or len(key) > 32:
+        return await ctx.send("A trigger must start with `;-;`  `?`  or `$` (max 32 characters), "
+                              f"e.g. `{ctx.clean_prefix}c tri $hi Hello {{mention}}!`")
+    items = tg(ctx.guild.id)["items"]
+    if key not in items and len(items) >= MAX_TRIGGERS:
+        return await ctx.send(f"You can have at most {MAX_TRIGGERS} triggers. Remove one with `.tri status`.")
+    existed = key in items
+    items[key] = {"response": response[:1500], "by": ctx.author.id, "created": int(time.time())}
+    mark_dirty()
+    await ctx.send(f"✅ Trigger `{key}` {'updated' if existed else 'created'}.")
+
+
+@bot.group(name="tri", invoke_without_command=True, extras={"cat": "triggers"},
+           help="Triggers: .tri setting / .tri status")
+@trigger_user
+async def tri_group(ctx):
+    await ctx.send(f"`{ctx.clean_prefix}tri status` — list / remove triggers\n"
+                   f"`{ctx.clean_prefix}tri setting` — who can use triggers", delete_after=20)
+
+
+@tri_group.command(name="setting", aliases=["settings"], help="Who can use triggers: .tri setting add/remove @role @user")
+@backup_only
+async def tri_setting(ctx, action: str = "list", *targets: Union[discord.Role, discord.Member]):
+    g = tg(ctx.guild.id)
+    action = action.lower()
+    if action in ("add", "remove", "rm") and targets:
+        for t in targets:
+            key = "allowed_roles" if isinstance(t, discord.Role) else "allowed_users"
+            if action == "add" and t.id not in g[key]:
+                g[key].append(t.id)
+            elif action != "add" and t.id in g[key]:
+                g[key].remove(t.id)
+        mark_dirty()
+    roles = " ".join(f"<@&{r}>" for r in g["allowed_roles"]) or "—"
+    users = " ".join(f"<@{u}>" for u in g["allowed_users"]) or "—"
+    e = discord.Embed(title="⚡ Who can use triggers", color=discord.Color.blurple(),
+                      description="The bot owner can always use them. Nobody else can unless added here.")
+    e.add_field(name="Roles", value=roles, inline=False)
+    e.add_field(name="People", value=users, inline=False)
+    e.set_footer(text=f"{ctx.clean_prefix}tri setting add @role @user  •  {ctx.clean_prefix}tri setting remove @role")
+    await ctx.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+class TriStatusView(discord.ui.View):
+    def __init__(self, ctx):
+        super().__init__(timeout=180)
+        self.ctx = ctx
+        self.sel = None
+        self._build()
+
+    def items(self):
+        return tg(self.ctx.guild.id)["items"]
+
+    def embed(self):
+        its = self.items()
+        lines = [f"`{k}` → {_short(v['response'])}" for k, v in its.items()]
+        e = discord.Embed(title=f"⚡ Triggers ({len(its)}/{MAX_TRIGGERS})", color=discord.Color.blurple(),
+                          description=("\n".join(lines) or "No triggers yet. Create one with "
+                                       f"`{self.ctx.clean_prefix}c tri $hi Hello!`")[:4000])
+        if its:
+            e.set_footer(text="Pick triggers below to remove them.")
+        return e
+
+    def _build(self):
+        self.clear_items()
+        keys = list(self.items())[:MAX_TRIGGERS]
+        if keys:
+            self.sel = discord.ui.Select(placeholder="Remove triggers...", min_values=1, max_values=len(keys),
+                                         options=[discord.SelectOption(label=k[:100], value=k) for k in keys])
+            self.sel.callback = self._remove
+            self.add_item(self.sel)
+
+    async def interaction_check(self, i: discord.Interaction):
+        if i.user.id != self.ctx.author.id:
+            await i.response.send_message("Run `.tri status` yourself to use this.", ephemeral=True)
+            return False
+        return True
+
+    async def _remove(self, i: discord.Interaction):
+        for k in self.sel.values:
+            self.items().pop(k, None)
+        mark_dirty()
+        self._build()
+        await i.response.edit_message(embed=self.embed(), view=self if self.children else None)
+
+
+@tri_group.command(name="status", help="List all triggers and remove them")
+@trigger_user
+async def tri_status(ctx):
+    v = TriStatusView(ctx)
+    await ctx.send(embed=v.embed(), view=v if v.children else None)
+
+
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
-                 "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk"}
+                 "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk",
+                 "setup", "load", "start", "c", "tri"}
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)

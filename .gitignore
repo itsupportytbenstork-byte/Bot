@@ -13,3 +13,6 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+backups.json
+triggers.json
+*.broken.json
