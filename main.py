@@ -2929,17 +2929,16 @@ async def unhide(i: discord.Interaction, channel: Optional[discord.TextChannel] 
     await i.response.send_message(f"👁️ Unhid {channel.mention}")
 
 
-@bot.tree.command(name="dm", description="Send a DM to a user as the bot (bot owner only)")
-async def dm(i: discord.Interaction, user: discord.User, message: str):
-    if not await is_bot_owner(i.user):
-        return await i.response.send_message("🔒 Only the bot owner can use /dm.", ephemeral=True)
+@pcmd("dm", "moderation")
+@commands.has_permissions(moderate_members=True)
+async def dm(i: discord.Interaction, user: discord.User, *, message: str):
+    """Send a DM to a user as the bot: .dm @user message"""
     try:
         await user.send(message)
     except discord.Forbidden:
         return await i.response.send_message("Couldn't DM them (DMs closed).", ephemeral=True)
-    await i.response.send_message(f"✅ DM sent to {user.mention}", ephemeral=True)
-    if i.guild:
-        await log(i.guild, "📩 /dm used", f"{i.user.mention} -> {user.mention}\n{message}")
+    await i.response.send_message(f"✅ DM sent to {user.mention}", allowed_mentions=discord.AllowedMentions.none())
+    await log(i.guild, "📩 DM sent", f"{i.user.mention} -> {user.mention}\n{message}")
 
 
 @bot.tree.command(name="embed", description="Build and send a custom embed")
@@ -5929,8 +5928,7 @@ async def on_ready():
 
 
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
-                 "help", "purge", "slowmode", "lock", "unlock", "hide", "unhide", "massrole", "execute",
-                 "fnick", "memberinfo", "serverinfo", "ping"}
+                 "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk"}
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
