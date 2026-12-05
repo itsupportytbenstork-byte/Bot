@@ -1,0 +1,15 @@
+# secrets - never commit these
+.env
+
+# data the bot creates on first run (server settings, coins, warnings)
+config.json
+settings.json
+economy.json
+moderation.json
+*.old.json
+*.tmp
+
+__pycache__/
+*.pyc
+venv/
+.venv/
