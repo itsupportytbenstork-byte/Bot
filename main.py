@@ -5841,7 +5841,7 @@ async def start_web():
         return
     host = os.getenv("DASH_HOST", "0.0.0.0")
     try:
-        port = int(os.getenv("DASH_PORT") or os.getenv("SERVER_PORT") or 8080)
+        port = int(os.getenv("DASH_PORT") or os.getenv("PORT") or os.getenv("SERVER_PORT") or 8080)
     except ValueError:
         print("Web dashboard is OFF — DASH_PORT must be a number.")
         return
