@@ -1754,7 +1754,7 @@ class WarnListView(discord.ui.View):
                 pass
 
 
-@pcmd("wlist", "moderation", aliases=["warnings", "warns", "wl"])
+@pcmd("warnlist", "moderation", aliases=["wlist", "warnings", "warns", "wl"])
 @commands.has_permissions(moderate_members=True)
 async def wlist(i: discord.Interaction, member: discord.Member):
     """Show a member's warnings with delete buttons (mods only)"""
@@ -1762,7 +1762,7 @@ async def wlist(i: discord.Interaction, member: discord.Member):
     v.message = await i.response.send_message(embed=v.embed(), view=v)
 
 
-@pcmd("cwarn", "moderation", aliases=["cw", "clearwarns"])
+@pcmd("unw", "moderation", aliases=["unwarn", "cwarn", "cw", "clearwarns"])
 @commands.has_permissions(moderate_members=True)
 async def cwarn(i: discord.Interaction, member: discord.Member, number: Optional[int] = None):
     """Clear all of a member's warnings (or one: /cwarn @user 2)"""
@@ -1989,7 +1989,7 @@ CAT_LABELS = {"moderation": "🛡️ Moderation", "economy": "💰 Economy",
 async def help_cmd(i):
     """Show every command"""
     e = discord.Embed(title="📖 Commands", color=discord.Color.blurple(),
-                      description=f"Staff commands use `{i.prefix}name` only; others also work as `/name`. "
+                      description=f"All commands use the prefix, e.g. `{i.prefix}to @user 10m`. Settings, anti-nuke and anti-raid: `/dashboard`. "
                                   f"Shortcuts are shown after the `/` — e.g. `{i.prefix}blackjack/bj`.")
     for key, label in CAT_LABELS.items():
         items = []
@@ -3375,7 +3375,7 @@ bot.tree.add_command(filters_group)
 
 
 # ---------- Utility ----------
-@pcmd("avatar", "utility", aliases=["av", "pfp"])
+@pcmd("pfp", "utility", aliases=["avatar", "av"])
 async def avatar(i: discord.Interaction, user: Optional[discord.User] = None):
     user = user or i.user
     e = discord.Embed(title=f"{user.display_name}'s avatar", color=discord.Color.blurple())
@@ -3465,7 +3465,7 @@ async def announce_level(member, level, xp, guild):
     await send_greeting("level", member, guild, {"level": level, "xp": xp})
 
 
-@pcmd("tmessages", "levels", aliases=["tm"])
+@pcmd("tmsg", "levels", aliases=["tm", "tmessages"])
 async def tmessages(i, member: Optional[discord.Member] = None):
     """Messages sent today (server + one member) across ALL channels"""
     member = member or i.user
@@ -3477,6 +3477,34 @@ async def tmessages(i, member: Optional[discord.Member] = None):
     e.add_field(name=f"🏠 {i.guild.name}", value=f"**{server:,}**")
     e.add_field(name=f"💬 {member.display_name}", value=f"**{mine:,}**")
     e.add_field(name="Busiest channels today", value=top_channels(gc.get("msg_ch", {}).get(day, {})), inline=False)
+    await i.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+def _period_embed(i, member, period, title):
+    gc = gcfg(i.guild.id)
+    keys = period_keys(period)
+    chs = {}
+    for k in keys:
+        for ch, n in gc.get("msg_ch", {}).get(k, {}).items():
+            chs[ch] = chs.get(ch, 0) + n
+    e = discord.Embed(title=title, color=discord.Color.blurple())
+    e.add_field(name=f"🏠 {i.guild.name}", value=f"**{sum(gc['msg_days'].get(k, 0) for k in keys):,}**")
+    e.add_field(name=f"💬 {member.display_name}", value=f"**{user_msgs(i.guild.id, member.id, period):,}**")
+    e.add_field(name="Busiest channels", value=top_channels(chs), inline=False)
+    return e
+
+
+@pcmd("wmsg", "levels", aliases=["wm"])
+async def wmsg(i, member: Optional[discord.Member] = None):
+    """Messages sent this week (server + one member)"""
+    e = _period_embed(i, member or i.user, "week", "📨 Messages this week")
+    await i.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@pcmd("mmsg", "levels")
+async def mmsg(i, member: Optional[discord.Member] = None):
+    """Messages sent this month (server + one member)"""
+    e = _period_embed(i, member or i.user, "month", "📨 Messages this month")
     await i.response.send_message(embed=e, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -3537,7 +3565,7 @@ async def messageslb(i, period: str = "today"):
     await i.response.send_message(embed=lb_embed(i.guild, p), view=MsgLBView(i.user.id, i.guild, p))
 
 
-@pcmd("mmessages", "levels", aliases=["mm"])
+@pcmd("ttmsg", "levels", aliases=["mm", "mmessages"])
 async def mmessages(i, member: Optional[discord.Member] = None):
     member = member or i.user
     gid = i.guild.id
@@ -5898,6 +5926,17 @@ async def setup_hook():
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user}")
+
+
+KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
+                 "help", "purge", "slowmode", "lock", "unlock", "hide", "unhide", "massrole", "execute",
+                 "fnick", "memberinfo", "serverinfo", "ping"}
+for _c in list(bot.commands):
+    if _c.name not in KEEP_COMMANDS:
+        bot.remove_command(_c.name)
+for _c in list(bot.tree.get_commands()):
+    if _c.name != "dashboard":            # anti-nuke / anti-raid / setup live in the dashboard only
+        bot.tree.remove_command(_c.name)
 
 
 if not TOKEN:
