@@ -202,7 +202,7 @@ flush_all()          # first run: creates settings.json, economy.json and modera
 
 
 DEFAULT_GCFG = {
-    "log_channel": None, "whitelist": [], "prefix": ".",
+    "log_channel": None, "whitelist": [], "whitelist_roles": [], "prefix": ".",
     "welcome_channel": None, "welcome_msg": "Welcome {mention} to {server}! 🎉",
     "goodbye_channel": None, "goodbye_msg": "{user} has left the server.",
     "autorole": None, "verify_role": None, "unverified_role": None, "verify_channel": None,
@@ -313,6 +313,8 @@ def pcmd(name, cat, aliases=()):
         @functools.wraps(fn)
         async def wrapper(ctx, *args, **kwargs):
             await fn(PI(ctx), *args, **kwargs)
+        if cat == "moderation":      # staff commands: prefix only, no slash
+            return bot.command(name=name, aliases=list(aliases), help=doc, extras={"cat": cat})(wrapper)
         return bot.hybrid_command(name=name, aliases=list(aliases), description=doc,
                                   extras={"cat": cat})(wrapper)
     return deco
@@ -486,8 +488,11 @@ async def is_bot_owner(user):
 
 
 def is_trusted(guild, uid):
-    """Never punished by the security system: server owner, this bot, bot owner, anti-nuke whitelist."""
-    return uid in (guild.owner_id, getattr(bot.user, "id", None)) or uid in owner_ids() or uid in gcfg(guild.id)["whitelist"]
+    """Never punished by the security system: server owner, this bot, bot owner, anyone with a whitelisted ROLE."""
+    if uid in (guild.owner_id, getattr(bot.user, "id", None)) or uid in owner_ids():
+        return True
+    m = guild.get_member(uid)
+    return bool(m and {r.id for r in m.roles} & set(gcfg(guild.id)["whitelist_roles"]))
 
 
 STAFF_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_webhooks",
@@ -744,10 +749,10 @@ def sec_embed(guild):
         "dangerous role-permission edits are undone • mass channel/role creation counted as nuking."))
     e.add_field(name="🔴 Strict (strongest)", inline=False, value=(
         f"**Even admins** lose their **top {gc['sec_strip']}–5 roles + get warned** for unauthorised role changes, "
-        "permission edits or bot adds (5 roles on a repeat) • only the owner/whitelist/allowed roles may touch roles • "
+        "permission edits or bot adds (5 roles on a repeat) • only the owner.whitelist/allowed roles may touch roles • "
         "nuke = 2 actions → roles stripped + ban • raid = 50% threshold, 3× lock, raiders BANNED, accounts <1 day old "
         "kicked • spam/mention/invite filters on (mods and admins are exempt) with 10-min timeouts, duplicate-spam detection."))
-    e.set_footer(text="Only the server owner / bot owner can change the level. The owner, this bot and /whitelist "
+    e.set_footer(text="Only the server owner / bot owner can change the level. The owner, this bot and .whitelist "
                       "members are never punished. Undo with /security restore.")
     return e
 
@@ -838,7 +843,7 @@ async def bot_add_guard(guild, new_bot):
     if not actor_id or is_trusted(guild, actor_id):
         return False
     try:
-        await new_bot.kick(reason="Security: bots may only be added by the owner/whitelist")
+        await new_bot.kick(reason="Security: bots may only be added by the owner.whitelist")
     except discord.HTTPException:
         return False
     note = await sec_punish(guild, guild.get_member(actor_id), f"Added the bot {new_bot} without permission")
@@ -979,35 +984,41 @@ async def on_member_join(m):
 
 
 # ---------- Admin commands ----------
-@bot.tree.command(name="setlogs", description="Set the channel for logs")
-@app_commands.default_permissions(administrator=True)
+@pcmd("setlogs", "moderation")
+@commands.has_permissions(administrator=True)
 async def setlogs(i: discord.Interaction, channel: discord.TextChannel):
     gcfg(i.guild.id)["log_channel"] = channel.id
     save_cfg()
     await i.response.send_message(f"Logs will go to {channel.mention}", ephemeral=True)
 
 
-@bot.tree.command(name="whitelist", description="Add or remove a user from anti-nuke whitelist")
-@app_commands.default_permissions(administrator=True)
-@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
-                              app_commands.Choice(name="remove", value="remove")])
-async def whitelist(i: discord.Interaction, action: app_commands.Choice[str], user: discord.Member):
-    wl = gcfg(i.guild.id)["whitelist"]
-    if action.value == "add" and user.id not in wl:
-        wl.append(user.id)
-    elif action.value == "remove" and user.id in wl:
-        wl.remove(user.id)
+@pcmd("whitelist", "moderation")
+@commands.has_permissions(administrator=True)
+async def whitelist(i: discord.Interaction, action: str = "list", role: Optional[discord.Role] = None):
+    """Anti-nuke whitelist by ROLE: .whitelist add/remove @role, or .whitelist list"""
+    wl = gcfg(i.guild.id)["whitelist_roles"]
+    action = action.lower()
+    if action == "list" or role is None:
+        txt = " ".join(f"<@&{r}>" for r in wl) or "no roles"
+        return await i.response.send_message(f"Whitelisted roles: {txt}\nUse `{i.prefix}whitelist add/remove @role`.")
+    if action == "add" and role.id not in wl:
+        wl.append(role.id)
+    elif action in ("remove", "rm") and role.id in wl:
+        wl.remove(role.id)
+    elif action not in ("add", "remove", "rm"):
+        return await i.response.send_message(f"Use `{i.prefix}whitelist add/remove @role`.")
     save_cfg()
-    await i.response.send_message(f"Whitelist {action.value}: {user.mention}", ephemeral=True)
+    await i.response.send_message(f"Whitelist {action}: {role.mention}",
+                                  allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.tree.command(name="raidmode", description="Turn anti-raid lockdown on or off")
-@app_commands.default_permissions(administrator=True)
-@app_commands.choices(state=[app_commands.Choice(name="on", value="on"),
-                             app_commands.Choice(name="off", value="off")])
-async def raidmode(i: discord.Interaction, state: app_commands.Choice[str]):
-    raid_until[i.guild.id] = time.time() + 3600 if state.value == "on" else 0
-    await i.response.send_message(f"Raid mode {state.value}", ephemeral=True)
+@pcmd("raidmode", "moderation")
+@commands.has_permissions(administrator=True)
+async def raidmode(i: discord.Interaction, state: str):
+    """Turn anti-raid lockdown on or off: .raidmode on/off"""
+    on = state.lower() == "on"
+    raid_until[i.guild.id] = time.time() + 3600 if on else 0
+    await i.response.send_message(f"Raid mode {'on' if on else 'off'}")
 
 
 # ---------- /message ----------
@@ -1959,9 +1970,11 @@ async def rolepanel(i: discord.Interaction, channel: discord.TextChannel, title:
 
 
 # ---------- Prefix ----------
-@bot.tree.command(name="setprefix", description="Change the prefix for text commands")
-@app_commands.default_permissions(administrator=True)
-async def setprefix(i: discord.Interaction, prefix: app_commands.Range[str, 1, 5]):
+@pcmd("setprefix", "moderation")
+@commands.has_permissions(administrator=True)
+async def setprefix(i: discord.Interaction, prefix: str):
+    if not 1 <= len(prefix) <= 5:
+        return await i.response.send_message("Prefix must be 1-5 characters.", ephemeral=True)
     gcfg(i.guild.id)["prefix"] = prefix
     save_cfg()
     await i.response.send_message(f"Prefix set to `{prefix}`", ephemeral=True)
@@ -2015,7 +2028,7 @@ async def setting(i: discord.Interaction):
     e.add_field(name="Whitelisted users", value=str(len(g["whitelist"])))
     e.add_field(name="Raid lockdown", value="🔒 ON" if raid_on else "🔓 OFF")
     e.add_field(name="Role panels", value=str(len(g.get("panels", {}))))
-    e.set_footer(text="Use /setprefix, /setlogs, /whitelist, /raidmode to change these.")
+    e.set_footer(text="Use .setprefix, .setlogs, .whitelist, .raidmode to change these.")
     await i.response.send_message(embed=e, ephemeral=True)
 
 
@@ -2846,8 +2859,8 @@ async def _role_change(ctx, member, role_name, add):
                    allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.hybrid_group(name="r", aliases=["role"], invoke_without_command=True, extras={"cat": "moderation"},
-                  description="Add/remove roles by NAME: /r a @user role name")
+@bot.group(name="r", aliases=["role"], invoke_without_command=True, extras={"cat": "moderation"},
+           help="Add/remove roles by NAME: .r a @user role name")
 async def role_group(ctx):
     await ctx.send(f"Usage: `{ctx.clean_prefix}r a @user role name` (add) or "
                    f"`{ctx.clean_prefix}r r @user role name` (remove)", delete_after=15)
@@ -3130,11 +3143,11 @@ async def modlogs(i: discord.Interaction, member: discord.Member):
 
 
 # ====================================================================
-# /fnick and /ntc
+# .fnick and /ntc
 # ====================================================================
-@bot.tree.command(name="fnick", description="Force-change someone's nickname (leave blank to reset)")
-@app_commands.default_permissions(manage_nicknames=True)
-async def fnick(i: discord.Interaction, member: discord.Member, nickname: Optional[str] = None):
+@pcmd("fnick", "moderation")
+@commands.has_permissions(manage_nicknames=True)
+async def fnick(i: discord.Interaction, member: discord.Member, *, nickname: Optional[str] = None):
     if not can_act(i, member):
         return await i.response.send_message(DENY, ephemeral=True)
     try:
@@ -3217,9 +3230,9 @@ class VerifyView(discord.ui.View):
         await i.response.send_message("✅ You're verified!", ephemeral=True)
 
 
-@bot.tree.command(name="setverify", description="Set the role given by the Verify button")
-@app_commands.default_permissions(administrator=True)
-async def setverify(i: discord.Interaction, role: discord.Role, channel: discord.TextChannel,
+@pcmd("setverify", "moderation")
+@commands.has_permissions(administrator=True)
+async def setverify(i: discord.Interaction, role: discord.Role, channel: discord.TextChannel, *,
                     message: str = "Click below to verify and get access to the server."):
     g = gcfg(i.guild.id)
     g["verify_role"], g["verify_channel"], g["verify_msg"] = role.id, channel.id, message
@@ -3234,9 +3247,9 @@ async def setverify(i: discord.Interaction, role: discord.Role, channel: discord
     await i.followup.send(f"✅ Verify panel sent in {channel.mention}\n{unverified_summary(res)}", ephemeral=True)
 
 
-@bot.tree.command(name="setwelcome", description="Set the welcome channel and message")
-@app_commands.default_permissions(administrator=True)
-async def setwelcome(i: discord.Interaction, channel: discord.TextChannel,
+@pcmd("setwelcome", "moderation")
+@commands.has_permissions(administrator=True)
+async def setwelcome(i: discord.Interaction, channel: discord.TextChannel, *,
                      message: str = "Welcome {mention} to {server}! 🎉"):
     g = gcfg(i.guild.id)
     g["welcome_channel"], g["welcome_msg"] = channel.id, message
@@ -3246,9 +3259,9 @@ async def setwelcome(i: discord.Interaction, channel: discord.TextChannel,
         ephemeral=True)
 
 
-@bot.tree.command(name="setgoodbye", description="Set the goodbye channel and message")
-@app_commands.default_permissions(administrator=True)
-async def setgoodbye(i: discord.Interaction, channel: discord.TextChannel,
+@pcmd("setgoodbye", "moderation")
+@commands.has_permissions(administrator=True)
+async def setgoodbye(i: discord.Interaction, channel: discord.TextChannel, *,
                      message: str = "{user} has left the server."):
     g = gcfg(i.guild.id)
     g["goodbye_channel"], g["goodbye_msg"] = channel.id, message
@@ -3256,8 +3269,8 @@ async def setgoodbye(i: discord.Interaction, channel: discord.TextChannel,
     await i.response.send_message(f"✅ Goodbye messages go to {channel.mention}.", ephemeral=True)
 
 
-@bot.tree.command(name="setautorole", description="Set the role new members get automatically")
-@app_commands.default_permissions(administrator=True)
+@pcmd("setautorole", "moderation")
+@commands.has_permissions(administrator=True)
 async def setautorole(i: discord.Interaction, role: Optional[discord.Role] = None):
     if role and role >= i.guild.me.top_role:
         return await i.response.send_message("That role is above mine.", ephemeral=True)
@@ -3567,12 +3580,9 @@ async def execute(i, member: discord.Member, *, reason: str = "No reason given")
               discord.Color.dark_red())
 
 
-@bot.tree.command(name="slvlc", description="Set the channel where level-ups are announced (empty = turn off)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-@app_commands.describe(channel="Channel for level-up messages (leave empty to turn them off)",
-                       message="Optional new text. Variables: {mention} {level} {xp} {user} {server} or !user")
-async def slvlc(i: discord.Interaction, channel: Optional[discord.TextChannel] = None,
+@pcmd("slvlc", "moderation")
+@commands.has_permissions(administrator=True)
+async def slvlc(i: discord.Interaction, channel: Optional[discord.TextChannel] = None, *,
                 message: Optional[str] = None):
     g = gcfg(i.guild.id)
     g["level_channel"] = channel.id if channel else None
@@ -4273,7 +4283,7 @@ class DashView(discord.ui.View):
                              "• **Syntax** lists them all.")
             if p == "level":
                 e.description = ("Sent when a member levels up (100 XP = 1 level). Extra variables: "
-                                 "`{level}` and `{xp}`. You can also set the channel with `/slvlc`.\n"
+                                 "`{level}` and `{xp}`. You can also set the channel with `.slvlc`.\n"
                                  + e.description)
             e.add_field(name="Channel", value=self._ch(gc[f"{p}_channel"]))
             e.add_field(name="Embed", value=_on(ge["on"]))
@@ -4377,12 +4387,12 @@ class DashView(discord.ui.View):
             e.add_field(name="Role for the next item", value=self._role(st.get("shop_role"), "none"))
 
         elif p == "whitelist":
-            wl = gc["whitelist"]
+            wl = gc["whitelist_roles"]
             e.title = "🧱 Anti-nuke whitelist"
-            e.description = ("Members here can do mass bans, kicks or deletes without being auto-banned. "
+            e.description = ("Members with these ROLES can do mass bans, kicks or deletes without being auto-banned. "
                              "The server owner and the bot are always safe.")
             e.add_field(name=f"Whitelisted ({len(wl)})", inline=False,
-                        value=_clip(" ".join(f"<@{u}>" for u in wl) or "nobody", 1000))
+                        value=_clip(" ".join(f"<@&{u}>" for u in wl) or "no roles", 1000))
 
         elif p == "commands":
             e.title = "🚫 Command blocks"
@@ -4759,16 +4769,16 @@ class DashView(discord.ui.View):
         gid = g.id
 
         def add(v, ids):
-            wl = gcfg(gid)["whitelist"]
+            wl = gcfg(gid)["whitelist_roles"]
             for u in ids:
                 if u not in wl:
                     wl.append(u)
             save_cfg()
-        self.add_item(DashUser("Add members to the whitelist...", add))
-        wl = gcfg(gid)["whitelist"][:25]
+        self.add_item(DashRole("Add roles to the whitelist...", add, max_values=10))
+        wl = gcfg(gid)["whitelist_roles"][:25]
         if wl:
             async def remove(v, i, vals):
-                w = gcfg(gid)["whitelist"]
+                w = gcfg(gid)["whitelist_roles"]
                 for x in vals:
                     if int(x) in w:
                         w.remove(int(x))
@@ -4776,8 +4786,8 @@ class DashView(discord.ui.View):
                 await v.refresh(i)
             opts = []
             for u in wl:
-                m = g.get_member(u)
-                opts.append(discord.SelectOption(label=(str(m) if m else f"User {u}")[:100], value=str(u)))
+                r = g.get_role(u)
+                opts.append(discord.SelectOption(label=(r.name if r else f"Role {u}")[:100], value=str(u)))
             self.add_item(DashPick("Remove from the whitelist...", opts, remove, row=2, max_values=len(opts)))
 
     # ---------- command blocks (per channel) ----------
@@ -5375,13 +5385,14 @@ function shopTab() {
     }), "green")));
 }
 function whitelistTab() {
-  const list = S.data.whitelist.length ? S.data.whitelist.map((u) => el("div", {class: "sec"}, u.name + " (" + u.id + ") ",
-    btn("Remove", () => run(async () => { await api(gpath("/settings"), {whitelist: {remove: [u.id]}}); await load(); }, "Removed ✅"), "red"))) : [el("p", {}, "Nobody is whitelisted.")];
-  const ids = text("", {placeholder: "123456789012345678, 987654321098765432"});
-  return el("div", {}, el("p", {}, "Whitelisted members can do mass bans, kicks or deletes without being auto-banned by anti-nuke. The owner and the bot are always safe."), list,
-    field("Add user IDs", ids, "Discord: Settings > Advanced > Developer Mode, then right-click a user > Copy User ID. Separate several with commas."),
+  const list = S.data.whitelist.length ? S.data.whitelist.map((u) => el("div", {class: "sec"}, u.name + " ",
+    btn("Remove", () => run(async () => { await api(gpath("/settings"), {whitelist: {remove: [u.id]}}); await load(); }, "Removed ✅"), "red"))) : [el("p", {}, "No roles are whitelisted.")];
+  const r = el("select", {}, el("option", {value: ""}, "— pick a role —"));
+  for (const x of S.data.roles) r.append(el("option", {value: x.id}, x.name));
+  return el("div", {}, el("p", {}, "Members with a whitelisted ROLE can do mass bans, kicks or deletes without being auto-banned by anti-nuke. The owner and the bot are always safe."), list,
+    field("Add a role", r),
     el("div", {class: "btns"}, btn("Add", () => run(async () => {
-      await api(gpath("/settings"), {whitelist: {add: ids.value.split(/[,\s]+/).filter(Boolean)}}); await load();
+      if (r.value) { await api(gpath("/settings"), {whitelist: {add: [r.value]}}); await load(); }
     }), "green")));
 }
 function commandsTab() {
@@ -5624,8 +5635,8 @@ async def web_guild_data(request):
         "conf": {x: conf_get(x) for x in CONF_LABELS},
         "conf_fields": [{"id": x, "label": CONF_LABELS[x], "group": t} for t, ids in CONF_MODAL_GROUPS for x in ids],
         "shop": gc["shop"],
-        "whitelist": [{"id": str(u), "name": (g.get_member(u).display_name if g.get_member(u) else f"User {u}")}
-                      for u in gc["whitelist"]],
+        "whitelist": [{"id": str(u), "name": (g.get_role(u).name if g.get_role(u) else f"Role {u}")}
+                      for u in gc["whitelist_roles"]],
         "ntc": {c: cs for c, cs in gc["ntc"].items() if cs}, "categories": CAT_LABELS,
         "role_sec": {"level": gc["role_sec"], "roles": [str(r) for r in gc["role_sec_roles"]],
                      "reason": gc["role_sec_reason"], "warn": gc["role_sec_warn"],
@@ -5685,13 +5696,13 @@ async def web_settings(request):
     wlb = body.get("whitelist")
     if isinstance(wlb, dict):
         for x in wlb.get("add", []):
-            uid = int(str(x).strip())
-            if uid not in gc["whitelist"]:
-                gc["whitelist"].append(uid)
+            rid = int(str(x).strip())
+            if g.get_role(rid) and rid not in gc["whitelist_roles"]:
+                gc["whitelist_roles"].append(rid)
         for x in wlb.get("remove", []):
-            uid = int(str(x).strip())
-            if uid in gc["whitelist"]:
-                gc["whitelist"].remove(uid)
+            rid = int(str(x).strip())
+            if rid in gc["whitelist_roles"]:
+                gc["whitelist_roles"].remove(rid)
     nt = body.get("ntc")
     if isinstance(nt, dict):
         ch = web_channel(g, nt.get("channel"))
