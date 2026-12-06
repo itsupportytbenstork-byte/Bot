@@ -6775,33 +6775,64 @@ async def b_group(ctx):
     await ctx.send(f"Usage: `{ctx.clean_prefix}b a @role @user @user ...`", delete_after=15)
 
 
-@b_group.command(name="a", aliases=["add"], help="Give one role to many people: .b a role name @user @user")
+def _member_index(guild):
+    """lower-case name -> member. Usernames win over display names."""
+    idx = {}
+    for m in guild.members:
+        for n in (m.display_name, m.global_name):
+            if n:
+                idx[n.lower()] = m
+    for m in guild.members:
+        idx[m.name.lower()] = m
+    return idx
+
+
+def _find_member(guild, idx, token):
+    m = re.fullmatch(r"<@!?(\d+)>|(\d{15,21})", token)
+    if m:
+        return guild.get_member(int(m.group(1) or m.group(2)))
+    return idx.get(token.lstrip("@").lower())
+
+
+@b_group.command(name="a", aliases=["add"],
+                 help="Give one role to many people, no pings needed: .b a role name user1 user2 user3")
 @owner_only
 async def b_add(ctx, *, text: str):
-    cut = text.find("<@")
-    role_text = (text if cut < 0 else text[:cut]).strip()
-    ids = [int(x) for x in re.findall(r"<@!?(\d+)>", text)]
-    if not role_text or not ids:
-        return await ctx.send(f"Usage: `{ctx.clean_prefix}b a role name @user @user ...`")
-    role, matches = resolve_role(ctx.guild, role_text)
+    words = text.split()
+    idx = _member_index(ctx.guild)
+    role, rest = None, []
+    for strict in (True, False):          # strict: the word after the role name must be a real member
+        for k in range(1, len(words)):
+            r, _ = resolve_role(ctx.guild, " ".join(words[:k]))
+            if r is None or (strict and _find_member(ctx.guild, idx, words[k]) is None):
+                continue
+            role, rest = r, words[k:]
+            break
+        if role:
+            break
     if role is None:
-        hint = ("Which one did you mean? " + ", ".join(f"`{r.name}`" for r in matches)) if matches else ""
-        return await ctx.send(f"❌ I couldn't find a role like `{role_text[:50]}`. {hint}")
+        return await ctx.send(f"Usage: `{ctx.clean_prefix}b a role name user1 user2 ...` "
+                              "(usernames, IDs or pings). I couldn't find the role at the start.")
     if role.managed or role.is_default() or role >= ctx.guild.me.top_role:
         return await ctx.send(f"I can't give **{role.name}** (managed, or above my role).")
-    ok = failed = 0
-    for uid in dict.fromkeys(ids):
-        mem = ctx.guild.get_member(uid)
+    ok, failed, unknown = 0, 0, []
+    for tok in dict.fromkeys(rest):
+        mem = _find_member(ctx.guild, idx, tok)
+        if mem is None:
+            unknown.append(tok)
+            continue
         try:
-            if mem is None:
-                raise discord.HTTPException(None, "not in server")
             if role not in mem.roles:
                 await mem.add_roles(role, reason=f"Bulk add by {ctx.author}")
             ok += 1
         except discord.HTTPException:
             failed += 1
-    await ctx.send(f"✅ **{role.name}** given to {ok} members" + (f" ({failed} failed)" if failed else ""),
-                   allowed_mentions=discord.AllowedMentions.none())
+    msg = f"✅ **{role.name}** given to {ok} members"
+    if failed:
+        msg += f" ({failed} failed)"
+    if unknown:
+        msg += f"\nNot found ({len(unknown)}): " + ", ".join(f"`{u[:32]}`" for u in unknown[:15])
+    await ctx.send(msg[:1900], allowed_mentions=discord.AllowedMentions.none())
 
 
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
