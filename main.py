@@ -228,7 +228,7 @@ DEFAULT_GCFG = {
     "filters": {"spam": False, "link": False, "mention": False},
     "economy": {}, "shop": {}, "ntc": {},
     "level_channel": None, "level_msg": "🎉 {mention} just reached **level {level}**!",
-    "execute_role": None, "msg_days": {},
+    "execute_role": None, "msg_days": {}, "mod_roles": [], "admin_roles": [], "strikes": {},
     "role_sec": "normal", "role_sec_roles": [], "role_sec_warn": True, "role_sec_revert": True,
     "role_sec_reason": "Trying to add or remove role from !user",
     "sec_level": "low", "sec_strip": 3, "sec_stripped": {}, "cmd_perms": {},
@@ -505,15 +505,35 @@ async def is_bot_owner(user):
         return user.id in owner_ids()
 
 
+def staff_level(guild, member):
+    """'owner' (server/bot owner), 'admin' (admin role or Administrator), 'mod' (mod role) or None."""
+    if member.id == guild.owner_id or member.id in owner_ids():
+        return "owner"
+    gc = gcfg(guild.id)
+    mine = {r.id for r in member.roles}
+    if member.guild_permissions.administrator or mine & set(gc["admin_roles"]):
+        return "admin"
+    if mine & set(gc["mod_roles"]):
+        return "mod"
+    return None
+
+
 def _owner_has_permissions(**perms):
-    """Like commands.has_permissions, but the bot owner always passes (even with only Administrator)."""
+    """Like commands.has_permissions, but staff roles count: owners/admins always pass, mods pass
+    everything except Administrator-only commands. Before any staff role is set, Discord permissions decide."""
     async def predicate(ctx):
-        if ctx.author.id in owner_ids():
+        if not ctx.guild:
+            raise commands.NoPrivateMessage()
+        lvl = staff_level(ctx.guild, ctx.author)
+        if lvl in ("owner", "admin") or (lvl == "mod" and not perms.get("administrator")):
             return True
-        missing = [n for n, v in perms.items() if getattr(ctx.permissions, n) != v]
-        if not missing:
-            return True
-        raise commands.MissingPermissions(missing)
+        gc = gcfg(ctx.guild.id)
+        if not (gc["mod_roles"] or gc["admin_roles"]):
+            missing = [n for n, v in perms.items() if getattr(ctx.permissions, n) != v]
+            if not missing:
+                return True
+            raise commands.MissingPermissions(missing)
+        raise commands.MissingPermissions(list(perms))
     return commands.check(predicate)
 
 
@@ -1608,6 +1628,10 @@ def fmt_minutes(m):
     return " ".join(x for x in (f"{d}d" if d else "", f"{h}h" if h else "", f"{mi}m" if mi else "") if x)
 
 
+MOD_MAX_TIMEOUT_MIN = 7 * 24 * 60      # mods: 1 week at most
+MOD_WARNS_PER_DAY = 2                  # mods: warnings they may give in 24 hours
+
+
 async def _do_timeout(i, member, duration, reason):
     # allow "1 h spam" / "30 min spam": unit word glued to the reason
     m = re.match(r"(m|mins?|minutes?|h|hrs?|hours?|d|days?)\b\s*(.*)", reason, re.I | re.S)
@@ -1621,6 +1645,8 @@ async def _do_timeout(i, member, duration, reason):
             f"Example: `{i.prefix}to @user 2h spamming`", ephemeral=True)
     if not can_act(i, member):
         return await i.response.send_message(DENY, ephemeral=True)
+    if staff_level(i.guild, i.user) == "mod" and minutes > MOD_MAX_TIMEOUT_MIN:
+        return await i.response.send_message("Mods can time out for **1 week** at most.", ephemeral=True)
     await member.timeout(datetime.timedelta(minutes=minutes), reason=f"{i.user}: {reason}")
     await i.response.send_message(f"🔇 Timed out **{member}** for **{fmt_minutes(minutes)}** | {reason}")
     await log(i.guild, "🔇 Timeout", f"{member} by {i.user.mention} for {fmt_minutes(minutes)}\n{reason}",
@@ -1685,6 +1711,14 @@ async def warn(i: discord.Interaction, member: discord.Member, *, reason: str = 
     """Warn a member (5 warns = auto-mute)"""
     if member.bot or not can_act(i, member):
         return await i.response.send_message(DENY, ephemeral=True)
+    if staff_level(i.guild, i.user) == "mod":
+        since = time.time() - 86400
+        given = sum(1 for lst in warns(i.guild.id).values() for x in lst
+                    if x.get("by") == i.user.id and x.get("time", 0) >= since)
+        if given >= MOD_WARNS_PER_DAY:
+            return await i.response.send_message(
+                f"Mods can give **{MOD_WARNS_PER_DAY} warns per day** and you used them. Ask an admin.",
+                ephemeral=True)
     count = await add_warn(i.guild, member, reason, i.user.id)
     await i.response.send_message(f"⚠️ Warned {member.mention} ({count} total) | {reason}")
     await log(i.guild, "⚠️ Warn", f"{member} by {i.user.mention}\n{reason}", discord.Color.yellow())
@@ -1692,7 +1726,7 @@ async def warn(i: discord.Interaction, member: discord.Member, *, reason: str = 
 
 def is_staff(user):
     p = user.guild_permissions
-    return p.administrator or p.moderate_members
+    return staff_level(user.guild, user) is not None or p.administrator or p.moderate_members
 
 
 class WarnListView(discord.ui.View):
@@ -1723,7 +1757,7 @@ class WarnListView(discord.ui.View):
             x = w[n]
             by = f"<@{x['by']}>" if x.get("by") else "auto"
             e.add_field(name=f"#{n + 1}", value=f"{x['reason'][:300]}\nBy {by} • <t:{x['time']}:R>", inline=False)
-        e.set_footer(text=f"{len(w)} total • page {self.page + 1}/{self.pages()} • 🗑 deletes that warning (mods only)")
+        e.set_footer(text=f"{len(w)} total • page {self.page + 1}/{self.pages()} • 🗑 deletes that warning (admins only)")
         return e
 
     def build(self):
@@ -1731,17 +1765,23 @@ class WarnListView(discord.ui.View):
         w = self.items()
         self.page = min(self.page, self.pages() - 1)
         start = self.page * self.PER
-        for n in range(start, min(start + self.PER, len(w))):
-            b = discord.ui.Button(label=f"🗑 #{n + 1}", style=discord.ButtonStyle.danger, row=0)
-            b.callback = self.make_delete(n)
-            self.add_item(b)
+        viewer = self.guild.get_member(self.viewer_id)
+        can_del = bool(viewer and staff_level(self.guild, viewer) in ("owner", "admin"))     # mods can't unwarn
+        if can_del:
+            for n in range(start, min(start + self.PER, len(w))):
+                b = discord.ui.Button(label=f"🗑 #{n + 1}", style=discord.ButtonStyle.danger, row=0)
+                b.callback = self.make_delete(n)
+                self.add_item(b)
         if w:
             prev = discord.ui.Button(label="◀", row=1, disabled=self.page == 0)
             nxt = discord.ui.Button(label="▶", row=1, disabled=self.page >= self.pages() - 1)
-            clr = discord.ui.Button(label="Clear all", style=discord.ButtonStyle.danger, row=1)
-            prev.callback, nxt.callback, clr.callback = self.go(-1), self.go(1), self.clear_all
-            for b in (prev, nxt, clr):
-                self.add_item(b)
+            prev.callback, nxt.callback = self.go(-1), self.go(1)
+            self.add_item(prev)
+            self.add_item(nxt)
+            if can_del:
+                clr = discord.ui.Button(label="Clear all", style=discord.ButtonStyle.danger, row=1)
+                clr.callback = self.clear_all
+                self.add_item(clr)
 
     async def interaction_check(self, i):
         if not is_staff(i.user):
@@ -1798,7 +1838,9 @@ async def wlist(i: discord.Interaction, member: discord.Member):
 @pcmd("unw", "moderation", aliases=["unwarn", "cwarn", "cw", "clearwarns"])
 @commands.has_permissions(moderate_members=True)
 async def cwarn(i: discord.Interaction, member: discord.Member, number: Optional[int] = None):
-    """Clear all of a member's warnings (or one: /cwarn @user 2)"""
+    """Remove a member's warnings (admins only): .unw @user [number]"""
+    if staff_level(i.guild, i.user) == "mod":
+        return await i.response.send_message("Only admins can remove warnings.", ephemeral=True)
     w = warns(i.guild.id).get(str(member.id), [])
     if not w:
         return await i.response.send_message(f"**{member}** has no warnings.", ephemeral=True)
@@ -2023,7 +2065,8 @@ CAT_LABELS = {"moderation": "🛡️ Moderation", "economy": "💰 Economy",
 async def help_cmd(i):
     """Show every command"""
     e = discord.Embed(title="📖 Commands", color=discord.Color.blurple(),
-                      description=f"All commands use the prefix, e.g. `{i.prefix}to @user 10m`. Settings, anti-nuke and anti-raid: `/dashboard`. "
+                      description=f"Use the prefix, e.g. `{i.prefix}to @user 10m`. Settings, staff roles, anti-nuke and anti-raid: `/dashboard`. "
+                                  f"You only see the commands your role can use."
                                   f"Shortcuts are shown after the `/` — e.g. `{i.prefix}blackjack/bj`.")
     for key, label in CAT_LABELS.items():
         items = []
@@ -2111,7 +2154,8 @@ async def apply_filters(message):
     if is_trusted(message.guild, member.id):
         return False
     perms = member.guild_permissions
-    if S["staff_exempt"] and (perms.administrator or perms.manage_messages or perms.moderate_members):
+    if S["staff_exempt"] and (perms.administrator or perms.manage_messages or perms.moderate_members
+                              or staff_level(message.guild, member)):
         return False
     force = S["force"]
     content = message.content
@@ -4173,6 +4217,7 @@ DASH_PAGES = {
     "shop": ("🛒", "Shop"),
     "rolesec": ("🔐", "Role security"),
     "moderation": ("🔨", "Moderation (.execute)"),
+    "staff": ("👮", "Staff roles (mod / admin)"),
     "whitelist": ("🧱", "Anti-nuke whitelist"),
     "commands": ("🚫", "Command blocks"),
     "tuning": ("⚙️", "Numbers & limits"),
@@ -4458,6 +4503,18 @@ class DashView(discord.ui.View):
             e.add_field(name=f"Whitelisted ({len(wl)})", inline=False,
                         value=_clip(" ".join(f"<@&{u}>" for u in wl) or "no roles", 1000))
 
+        elif p == "staff":
+            e.title = "👮 Staff roles"
+            e.description = ("Pick which roles are **Mods** and which are **Admins**.\n"
+                             "**Mods** can use the moderation commands with limits: timeout 1 week at most, "
+                             f"{MOD_WARNS_PER_DAY} warns per day, can't remove warnings, no strikes.\n"
+                             "**Admins** have full power, including `.strike`, `.uns` and `.unw`. "
+                             "The server owner and the bot owner always have full power.")
+            e.add_field(name="👮 Mod roles", inline=False,
+                        value=_clip(" ".join(f"<@&{r}>" for r in gc["mod_roles"]) or "none", 1000))
+            e.add_field(name="👑 Admin roles", inline=False,
+                        value=_clip(" ".join(f"<@&{r}>" for r in gc["admin_roles"]) or "none", 1000))
+
         elif p == "commands":
             e.title = "🚫 Command blocks"
             e.description = "Pick a channel, then choose which command categories are blocked there."
@@ -4502,6 +4559,8 @@ class DashView(discord.ui.View):
             self._shop_controls()
         elif p == "whitelist":
             self._whitelist_controls()
+        elif p == "staff":
+            self._staff_controls()
         elif p == "commands":
             self._commands_controls()
         elif p == "verify":
@@ -4826,6 +4885,30 @@ class DashView(discord.ui.View):
             self.add_item(DashPick("Remove an item...",
                                    [discord.SelectOption(label=n[:100], value=n[:100]) for n in names],
                                    remove, row=3))
+
+    # ---------- staff roles (mod / admin) ----------
+    def _staff_controls(self):
+        gid = self.guild.id
+
+        def maker(key):
+            def setter(v, ids):
+                gcfg(gid)[key] = [r for r in ids if r != gid][:10]
+                save_cfg()
+            return setter
+
+        def clearer(key, label, row):
+            b = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=row)
+
+            async def cb(i):
+                gcfg(gid)[key] = []
+                save_cfg()
+                await self.refresh(i)
+            b.callback = cb
+            return b
+        self.add_item(DashRole("Pick the MOD roles...", maker("mod_roles"), row=1, max_values=10))
+        self.add_item(DashRole("Pick the ADMIN roles...", maker("admin_roles"), row=2, max_values=10))
+        self.add_item(clearer("mod_roles", "Clear mod roles", 3))
+        self.add_item(clearer("admin_roles", "Clear admin roles", 3))
 
     # ---------- anti-nuke whitelist ----------
     def _whitelist_controls(self):
@@ -5214,7 +5297,7 @@ details{margin-top:8px;color:var(--mute)} code{background:var(--field);padding:1
 <script>
 const S = {gid: null, data: null, tab: "home", guilds: []};
 const TABS = [["home","🏠 Overview"],["welcome","👋 Welcome"],["goodbye","🚪 Goodbye"],["level","📈 Levels"],["verify","✅ Verify"],["autorole","🎭 Auto-role"],
-              ["roles","🎨 Role panel"],["rules","📜 Rules"],["shop","🛒 Shop"],["rolesec","🔐 Role security"],["moderation","🔨 Moderation"],["whitelist","🧱 Whitelist"],["commands","🚫 Command blocks"],["tuning","⚙️ Numbers"],["security","🛡️ Security"]];
+              ["roles","🎨 Role panel"],["rules","📜 Rules"],["shop","🛒 Shop"],["rolesec","🔐 Role security"],["moderation","🔨 Moderation"],["staff","👮 Staff roles"],["whitelist","🧱 Whitelist"],["commands","🚫 Command blocks"],["tuning","⚙️ Numbers"],["security","🛡️ Security"]];
 const VARS = ["!user","!member","!member_ping","!info","{mention}","{user}","{user.name}","{user.display}","{user.id}","{user.avatar}","{user.created}",
               "{user.joined}","{server}","{server.id}","{server.icon}","{membercount}","{membercount.ordinal}","{newline}"];
 
@@ -5321,7 +5404,7 @@ function render() {
   const tabs = el("div", {class: "tabs"}, TABS.map(([k, l]) => el("button", {type: "button", class: S.tab === k ? "on" : "", onclick: () => { S.tab = k; render(); }}, l)));
   const views = {welcome: () => greetTab("welcome"), goodbye: () => greetTab("goodbye"), level: () => greetTab("level"),
                  verify: verifyTab, autorole: autoroleTab, roles: rolesTab, rules: rulesTab,
-                 home: homeTab, rolesec: rolesecTab, moderation: moderationTab, shop: shopTab, whitelist: whitelistTab, commands: commandsTab, tuning: confTab, security: securityTab};
+                 home: homeTab, rolesec: rolesecTab, moderation: moderationTab, staff: staffTab, shop: shopTab, whitelist: whitelistTab, commands: commandsTab, tuning: confTab, security: securityTab};
   $app().replaceChildren(
     el("div", {class: "top"}, el("h1", {}, "⚙️ Bot Dashboard"), el("div", {class: "row"}, gs, btn("Log out", async () => { await api("/logout", {}); showLogin(); }, "grey"))),
     tabs, el("div", {class: "card"}, views[S.tab]()));
@@ -5446,6 +5529,21 @@ function shopTab() {
     field("Item name", name), field("Price (coins)", price), field("Role it gives (optional)", role),
     el("div", {class: "btns"}, btn("Save item", () => run(async () => {
       await api(gpath("/settings"), {shop: {set: {name: name.value, price: price.value, role: role.value || null}}}); await load();
+    }), "green")));
+}
+function staffTab() {
+  const pick = (cur) => {
+    const s = el("select", {multiple: "multiple", size: "8"});
+    for (const r of S.data.roles) { const o = el("option", {value: r.id}, r.name); if (cur.includes(r.id)) o.selected = true; s.append(o); }
+    return s;
+  };
+  const mod = pick(S.data.staff.mod), adm = pick(S.data.staff.admin);
+  const vals = (s) => Array.from(s.selectedOptions).map((o) => o.value);
+  return el("div", {}, el("p", {}, "Mods can use the moderation commands with limits: timeout 1 week at most, 2 warns per day, can't remove warnings, no strikes. Admins have full power. The server owner and the bot owner always do."),
+    field("Mod roles", mod, "Tap or Ctrl/Cmd+click to pick several. Nothing selected = none."),
+    field("Admin roles", adm, "Admins can also use .strike, .uns and .unw."),
+    el("div", {class: "btns"}, btn("Save", () => run(async () => {
+      await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm)}}); await load();
     }), "green")));
 }
 function whitelistTab() {
@@ -5699,6 +5797,7 @@ async def web_guild_data(request):
         "conf": {x: conf_get(x) for x in CONF_LABELS},
         "conf_fields": [{"id": x, "label": CONF_LABELS[x], "group": t} for t, ids in CONF_MODAL_GROUPS for x in ids],
         "shop": gc["shop"],
+        "staff": {"mod": [str(r) for r in gc["mod_roles"]], "admin": [str(r) for r in gc["admin_roles"]]},
         "whitelist": [{"id": str(u), "name": (g.get_role(u).name if g.get_role(u) else f"Role {u}")}
                       for u in gc["whitelist_roles"]],
         "ntc": {c: cs for c, cs in gc["ntc"].items() if cs}, "categories": CAT_LABELS,
@@ -5757,6 +5856,16 @@ async def web_settings(request):
                 raise WebError("Item name is required and the price must be 1-1000000.")
             r = web_role(g, sh["set"].get("role"))
             gc["shop"][name] = {"price": price, "role": r.id if r else None}
+    stb = body.get("staff")
+    if isinstance(stb, dict):
+        for key, field_ in (("mod", "mod_roles"), ("admin", "admin_roles")):
+            if key in stb:
+                ids = []
+                for x in stb[key] or []:
+                    r = g.get_role(int(str(x).strip()))
+                    if r and not r.is_default() and r.id not in ids:
+                        ids.append(r.id)
+                gc[field_] = ids[:10]
     wlb = body.get("whitelist")
     if isinstance(wlb, dict):
         for x in wlb.get("add", []):
@@ -6498,14 +6607,96 @@ async def tri_status(ctx):
     await ctx.send(embed=v.embed(), view=v if v.children else None)
 
 
+# ====================================================================
+# STRIKES (.strike  .strike list  .uns) — admins only
+# ====================================================================
+STRIKE_MAX = 3
+admin_only = _check(lambda g, m: staff_level(g, m) in ("owner", "admin"))
+
+
+def strikes(gid):
+    return gcfg(gid).setdefault("strikes", {})
+
+
+async def notify_owners(guild, text):
+    """DM every bot owner (falls back to the server owner if none can be reached)."""
+    sent = False
+    for uid in owner_ids():
+        try:
+            user = bot.get_user(uid) or await bot.fetch_user(uid)
+            await user.send(text)
+            sent = True
+        except discord.HTTPException:
+            pass
+    if not sent and guild.owner:
+        try:
+            await guild.owner.send(text)
+        except discord.HTTPException:
+            pass
+
+
+@bot.group(name="strike", invoke_without_command=True, extras={"cat": "moderation"},
+           help="Give a strike (3 strikes = the bot owner is told): .strike @user reason  •  .strike list")
+@admin_only
+async def strike_group(ctx, member: discord.Member, *, reason: str = "No reason given"):
+    if member.bot or member.id in (ctx.guild.owner_id, ctx.author.id) or member.id in owner_ids():
+        return await ctx.send("I can't give a strike to that member.")
+    lst = strikes(ctx.guild.id).setdefault(str(member.id), [])
+    lst.append({"reason": reason[:300], "by": ctx.author.id, "t": int(time.time())})
+    mark_dirty()
+    n = len(lst)
+    await ctx.send(f"⚡ Strike **{n}/{STRIKE_MAX}** for {member.mention} | {reason}",
+                   allowed_mentions=discord.AllowedMentions.none())
+    await log(ctx.guild, "⚡ Strike", f"{member} ({n}/{STRIKE_MAX}) by {ctx.author.mention}\n{reason}",
+              discord.Color.orange())
+    if n >= STRIKE_MAX:
+        await notify_owners(ctx.guild, f"🚨 **{member}** (`{member.id}`) in **{ctx.guild.name}** already got "
+                                       f"**{n} strikes**, so remove them.\nLast strike: {reason[:300]} "
+                                       f"(by {ctx.author})")
+        await ctx.send(f"🚨 {member.mention} has {n} strikes. I told the bot owner to remove them.",
+                       allowed_mentions=discord.AllowedMentions.none())
+
+
+@strike_group.command(name="list", aliases=["all"], help="Show everyone's strike level")
+@admin_only
+async def strike_list(ctx):
+    rows = sorted(((len(v), uid, v) for uid, v in strikes(ctx.guild.id).items() if v), reverse=True)
+    lines = [f"<@{uid}> — **{n}/{STRIKE_MAX}**{' 🚨' if n >= STRIKE_MAX else ''} • last: {_short(v[-1]['reason'], 50)}"
+             for n, uid, v in rows[:40]]
+    if len(rows) > 40:
+        lines.append(f"...and {len(rows) - 40} more")
+    e = discord.Embed(title="⚡ Strikes", color=discord.Color.orange(),
+                      description="\n".join(lines) or "Nobody has a strike.")
+    await ctx.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="uns", aliases=["unstrike"], extras={"cat": "moderation"},
+             help="Remove a strike: .uns @user last  or  .uns @user first")
+@admin_only
+async def uns_cmd(ctx, user: discord.User, which: str = "last"):
+    w = which.lower()[:1]
+    if w not in ("l", "f"):
+        return await ctx.send(f"Use `{ctx.clean_prefix}uns @user last` or `{ctx.clean_prefix}uns @user first`.")
+    lst = strikes(ctx.guild.id).get(str(user.id), [])
+    if not lst:
+        return await ctx.send(f"**{user}** has no strikes.")
+    gone = lst.pop(0 if w == "f" else -1)
+    if not lst:
+        strikes(ctx.guild.id).pop(str(user.id), None)
+    mark_dirty()
+    await ctx.send(f"🧽 Removed the {'first' if w == 'f' else 'last'} strike of **{user}** "
+                   f"({len(lst)}/{STRIKE_MAX} left) — \"{_short(gone['reason'], 60)}\"")
+    await log(ctx.guild, "🧽 Strike removed", f"{user} by {ctx.author.mention}")
+
+
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
                  "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk",
-                 "setup", "load", "start", "c", "tri"}
+                 "setup", "load", "start", "c", "tri", "strike", "uns"}
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
 for _c in list(bot.tree.get_commands()):
-    if _c.name != "dashboard":            # anti-nuke / anti-raid / setup live in the dashboard only
+    if _c.name not in ("dashboard", "help"):    # anti-nuke / anti-raid / setup live in the dashboard only
         bot.tree.remove_command(_c.name)
 
 
