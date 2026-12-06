@@ -1038,7 +1038,7 @@ async def on_member_join(m):
 
 # ---------- Admin commands ----------
 @pcmd("setlogs", "moderation")
-@commands.has_permissions(administrator=True)
+@commands.has_permissions(moderate_members=True)
 async def setlogs(i: discord.Interaction, channel: discord.TextChannel):
     gcfg(i.guild.id)["log_channel"] = channel.id
     save_cfg()
@@ -3457,10 +3457,34 @@ bot.tree.add_command(filters_group)
 # ---------- Utility ----------
 @pcmd("pfp", "utility", aliases=["avatar", "av"])
 async def avatar(i: discord.Interaction, user: Optional[discord.User] = None):
+    """Profile card: avatar, names, account age and join date"""
     user = user or i.user
-    e = discord.Embed(title=f"{user.display_name}'s avatar", color=discord.Color.blurple())
-    e.set_image(url=user.display_avatar.url)
-    await i.response.send_message(embed=e)
+    try:
+        user = await bot.fetch_user(user.id)             # only a fetched user has the banner and accent colour
+    except discord.HTTPException:
+        pass
+    member = i.guild.get_member(user.id)
+    who = member or user
+    pic = who.display_avatar.replace(size=1024)
+    color = user.accent_color or (member.color if member and member.color.value else discord.Color.dark_grey())
+    e = discord.Embed(color=color)
+    e.set_author(name=who.display_name, icon_url=pic.url)
+    e.add_field(name="Name", value=who.display_name)
+    e.add_field(name="Username", value=f"@{user.name}")
+    e.add_field(name="ID", value=f"`{user.id}`")
+    made = int(user.created_at.timestamp())
+    e.add_field(name="Account created", value=f"<t:{made}:D>\n<t:{made}:R>")
+    joined = int(member.joined_at.timestamp()) if member and member.joined_at else None
+    e.add_field(name="Joined this server", value=f"<t:{joined}:D>\n<t:{joined}:R>" if joined else "Not in this server")
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Avatar", url=pic.url))
+    if user.banner:
+        e.set_image(url=user.banner.url)
+        e.set_thumbnail(url=pic.url)
+        view.add_item(discord.ui.Button(label="Banner", url=user.banner.url))
+    else:
+        e.set_image(url=pic.url)
+    await i.response.send_message(embed=e, view=view)
 
 
 @pcmd("serverinfo", "utility", aliases=["si"])
@@ -6691,7 +6715,7 @@ async def uns_cmd(ctx, user: discord.User, which: str = "last"):
 
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
                  "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk",
-                 "setup", "load", "start", "c", "tri", "strike", "uns"}
+                 "setup", "load", "start", "c", "tri", "strike", "uns", "setlogs"}
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
