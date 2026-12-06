@@ -1581,7 +1581,7 @@ async def kick(i: discord.Interaction, member: discord.Member, *, reason: str = 
     await log(i.guild, "👢 Kick", f"{member} by {i.user.mention}\n{reason}", discord.Color.orange())
 
 
-@pcmd("ban", "moderation", aliases=["b"])
+@pcmd("ban", "moderation")
 @commands.has_permissions(ban_members=True)
 async def ban(i: discord.Interaction, member: discord.Member, *, reason: str = "No reason given"):
     if not can_act(i, member):
@@ -6713,9 +6713,90 @@ async def uns_cmd(ctx, user: discord.User, which: str = "last"):
     await log(ctx.guild, "🧽 Strike removed", f"{user} by {ctx.author.mention}")
 
 
+# ====================================================================
+# .move @old > @new   and   .b a @role @user @user ...
+# ====================================================================
+owner_only = _check(lambda g, m: m.id in owner_ids())
+_MOVE_RE = re.compile(r"\s*(<@&\d+>|[^<>]+?)\s*>\s*(<@&\d+>|[^<>]+?)\s*")
+
+
+def _role_problem(ctx, role, owner):
+    if role.managed or role.is_default():
+        return f"**{role.name}** can't be given or removed manually."
+    if role >= ctx.guild.me.top_role or (not owner and role >= ctx.author.top_role):
+        return f"**{role.name}** is too high for me (or you)."
+    return None
+
+
+@bot.command(name="move", extras={"cat": "moderation"},
+             help="Move everyone from one role to another: .move @old > @new")
+@commands.has_permissions(manage_roles=True)
+async def move_cmd(ctx, *, spec: str):
+    m = _MOVE_RE.fullmatch(spec)
+    if not m:
+        return await ctx.send(f"Usage: `{ctx.clean_prefix}move @oldrole > @newrole`")
+    roles = []
+    for text in m.groups():
+        role, matches = resolve_role(ctx.guild, text)
+        if role is None:
+            hint = ("Which one did you mean? " + ", ".join(f"`{r.name}`" for r in matches)) if matches else ""
+            return await ctx.send(f"❌ I couldn't find a role like `{text[:50]}`. {hint}")
+        roles.append(role)
+    src, dst = roles
+    owner = ctx.author.id == ctx.guild.owner_id or ctx.author.id in owner_ids()
+    problem = (_role_problem(ctx, src, owner) or _role_problem(ctx, dst, owner)
+               or ("Those are the same role." if src == dst else None))
+    if problem:
+        return await ctx.send(problem)
+    if not await role_cmd_gate(ctx, ctx.author):
+        return
+    members = list(src.members)
+    if not members:
+        return await ctx.send(f"Nobody has **{src.name}**.")
+    await ctx.send(f"Moving {len(members)} members from **{src.name}** to **{dst.name}**...")
+    ok = failed = 0
+    for mem in members:
+        try:
+            if dst not in mem.roles:
+                await mem.add_roles(dst, reason=f"Move by {ctx.author}")
+            await mem.remove_roles(src, reason=f"Move by {ctx.author}")
+            ok += 1
+        except discord.HTTPException:
+            failed += 1
+    await ctx.send(f"✅ Moved {ok} members from **{src.name}** to **{dst.name}**"
+                   + (f" ({failed} failed)" if failed else ""), allowed_mentions=discord.AllowedMentions.none())
+    await log(ctx.guild, "🔁 Role move", f"{src.name} → {dst.name}, {ok} members, by {ctx.author.mention}")
+
+
+@bot.group(name="b", invoke_without_command=True, extras={"cat": "moderation"},
+           help="Bulk role tools (bot owner only): .b a @role @user @user")
+@owner_only
+async def b_group(ctx):
+    await ctx.send(f"Usage: `{ctx.clean_prefix}b a @role @user @user ...`", delete_after=15)
+
+
+@b_group.command(name="a", aliases=["add"], help="Give one role to many people: .b a @role @user @user")
+@owner_only
+async def b_add(ctx, role: discord.Role, *members: discord.Member):
+    if not members:
+        return await ctx.send(f"Usage: `{ctx.clean_prefix}b a @role @user @user ...`")
+    if role.managed or role.is_default() or role >= ctx.guild.me.top_role:
+        return await ctx.send(f"I can't give **{role.name}** (managed, or above my role).")
+    ok = failed = 0
+    for mem in dict.fromkeys(members):
+        try:
+            if role not in mem.roles:
+                await mem.add_roles(role, reason=f"Bulk add by {ctx.author}")
+            ok += 1
+        except discord.HTTPException:
+            failed += 1
+    await ctx.send(f"✅ **{role.name}** given to {ok} members" + (f" ({failed} failed)" if failed else ""),
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
                  "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk",
-                 "setup", "load", "start", "c", "tri", "strike", "uns", "setlogs"}
+                 "setup", "load", "start", "c", "tri", "strike", "uns", "setlogs", "move", "b"}
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
