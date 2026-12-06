@@ -6775,16 +6775,26 @@ async def b_group(ctx):
     await ctx.send(f"Usage: `{ctx.clean_prefix}b a @role @user @user ...`", delete_after=15)
 
 
-@b_group.command(name="a", aliases=["add"], help="Give one role to many people: .b a @role @user @user")
+@b_group.command(name="a", aliases=["add"], help="Give one role to many people: .b a role name @user @user")
 @owner_only
-async def b_add(ctx, role: discord.Role, *members: discord.Member):
-    if not members:
-        return await ctx.send(f"Usage: `{ctx.clean_prefix}b a @role @user @user ...`")
+async def b_add(ctx, *, text: str):
+    cut = text.find("<@")
+    role_text = (text if cut < 0 else text[:cut]).strip()
+    ids = [int(x) for x in re.findall(r"<@!?(\d+)>", text)]
+    if not role_text or not ids:
+        return await ctx.send(f"Usage: `{ctx.clean_prefix}b a role name @user @user ...`")
+    role, matches = resolve_role(ctx.guild, role_text)
+    if role is None:
+        hint = ("Which one did you mean? " + ", ".join(f"`{r.name}`" for r in matches)) if matches else ""
+        return await ctx.send(f"❌ I couldn't find a role like `{role_text[:50]}`. {hint}")
     if role.managed or role.is_default() or role >= ctx.guild.me.top_role:
         return await ctx.send(f"I can't give **{role.name}** (managed, or above my role).")
     ok = failed = 0
-    for mem in dict.fromkeys(members):
+    for uid in dict.fromkeys(ids):
+        mem = ctx.guild.get_member(uid)
         try:
+            if mem is None:
+                raise discord.HTTPException(None, "not in server")
             if role not in mem.roles:
                 await mem.add_roles(role, reason=f"Bulk add by {ctx.author}")
             ok += 1
