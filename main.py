@@ -2206,6 +2206,8 @@ async def apply_filters(message):
 async def on_message(message):
     if message.author.bot or not message.guild:
         return
+    if (message.guild.id, message.author.id) in relay_mode and await relay_message(message):
+        return
 
     # message counters (today / week / month / all time + per channel).
     # Done FIRST and on its own, so filters / AFK notices / missing send-permissions in
@@ -3411,29 +3413,6 @@ async def rulespanel(i: discord.Interaction, channel: discord.TextChannel, rule1
     await i.response.send_message(f"✅ Rules panel sent in {channel.mention}", ephemeral=True)
 
 
-@bot.tree.command(name="announce", description="Send an announcement with optional ping and embed")
-@app_commands.default_permissions(manage_messages=True)
-async def announce(i: discord.Interaction, channel: discord.TextChannel, text: str,
-                   as_embed: bool = True, title: str = "📢 Announcement",
-                   ping: Optional[Union[discord.Member, discord.Role]] = None,
-                   ping_everyone: bool = False):
-    if ping_everyone and not i.user.guild_permissions.mention_everyone:
-        return await i.response.send_message("You need the **Mention Everyone** permission to ping @everyone.",
-                                              ephemeral=True)
-    prefix = "@everyone " if ping_everyone else (ping.mention + " " if ping else "")
-    allowed = discord.AllowedMentions(users=True, roles=True, everyone=ping_everyone)
-    try:
-        if as_embed:
-            e = discord.Embed(title=title, description=text, color=discord.Color.blurple(),
-                              timestamp=discord.utils.utcnow())
-            await channel.send(content=prefix or None, embed=e, allowed_mentions=allowed)
-        else:
-            await channel.send(prefix + text, allowed_mentions=allowed)
-    except discord.Forbidden:
-        return await i.response.send_message("Can't send there.", ephemeral=True)
-    await i.response.send_message(f"✅ Announced in {channel.mention}", ephemeral=True)
-
-
 # ---------- Filter toggles (part of set B) ----------
 filters_group = app_commands.Group(name="filters", description="Toggle anti-spam/link/mass-mention")
 
@@ -3504,6 +3483,120 @@ async def serverinfo(i: discord.Interaction):
 @pcmd("ping", "utility")
 async def ping(i: discord.Interaction):
     await i.response.send_message(f"Pong! 🏓 {round(bot.latency * 1000)}ms")
+
+
+# ====================================================================
+# EXTRA COMMANDS: handy tools + small fun ones (prefix works, no pings)
+# ====================================================================
+import ast
+import operator as _op
+
+_STARTED = time.time()
+_NOPING = discord.AllowedMentions.none()
+_OPS = {ast.Add: _op.add, ast.Sub: _op.sub, ast.Mult: _op.mul, ast.Div: _op.truediv,
+        ast.Pow: _op.pow, ast.Mod: _op.mod, ast.USub: _op.neg, ast.FloorDiv: _op.floordiv}
+
+
+def _calc(node):
+    if isinstance(node, ast.Expression):
+        return _calc(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
+        a, b = _calc(node.left), _calc(node.right)
+        if isinstance(node.op, ast.Pow) and abs(b) > 100:
+            raise ValueError("exponent too big")
+        return _OPS[type(node.op)](a, b)
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
+        return _OPS[type(node.op)](_calc(node.operand))
+    raise ValueError("not a number sum")
+
+
+def _dur(text):
+    """'10m', '2h', '1d', '90s' -> seconds, or None."""
+    m = re.fullmatch(r"(\d+)\s*([smhd])", text.strip().lower())
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)] if m else None
+
+
+@pcmd("calc", "utility", aliases=["math"])
+async def calc(i: discord.Interaction, *, expression: str):
+    """Do a quick sum: .calc (2+3)*4"""
+    try:
+        r = _calc(ast.parse(expression.replace("^", "**").strip(), mode="eval"))
+    except (ValueError, SyntaxError, ZeroDivisionError, OverflowError):
+        return await i.response.send_message("I can only do numbers with + - * / % ^ and brackets.")
+    await i.response.send_message(f"`{expression[:100]}` = **{r:,.10g}**", allowed_mentions=_NOPING)
+
+
+@pcmd("remind", "utility", aliases=["remindme"])
+async def remind(i: discord.Interaction, when: str, *, text: str = "Time is up"):
+    """Remind yourself: .remind 10m take a break (max 1 day)"""
+    sec = _dur(when)
+    if not sec or sec > 86400:
+        return await i.response.send_message("Time like `30s`, `10m`, `2h` or `1d` (max 1 day).")
+    await i.response.send_message(f"Okay, I'll remind you in {when}.")
+    await asyncio.sleep(sec)
+    try:
+        await i.channel.send(f"{i.user.mention} reminder: {text[:300]}", allowed_mentions=discord.AllowedMentions(users=[i.user]))
+    except discord.HTTPException:
+        pass
+
+
+@pcmd("botinfo", "utility", aliases=["uptime", "stats"])
+async def botinfo(i: discord.Interaction):
+    """Bot uptime, ping and server count"""
+    up = int(time.time() - _STARTED)
+    e = discord.Embed(title="Bot status", color=0x5FC4A4)
+    e.add_field(name="Uptime", value=f"{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m")
+    e.add_field(name="Ping", value=f"{round(bot.latency * 1000)}ms")
+    e.add_field(name="Servers", value=len(bot.guilds))
+    await i.response.send_message(embed=e)
+
+
+@pcmd("roleinfo", "utility")
+async def roleinfo(i: discord.Interaction, *, role: str):
+    """Show a role: .roleinfo Staff (by name, no ping needed)"""
+    r, _ = resolve_role(i.guild, role)
+    if r is None:
+        return await i.response.send_message("I couldn't find that role.")
+    e = discord.Embed(title=r.name, color=r.color if r.color.value else 0x2C2D30)
+    e.add_field(name="Members", value=len(r.members))
+    e.add_field(name="Created", value=discord.utils.format_dt(r.created_at, "R"))
+    e.add_field(name="Position", value=r.position)
+    e.add_field(name="ID", value=str(r.id))
+    await i.response.send_message(embed=e, allowed_mentions=_NOPING)
+
+
+@pcmd("rolemembers", "utility", aliases=["inrole"])
+async def rolemembers(i: discord.Interaction, *, role: str):
+    """List who has a role: .rolemembers Staff"""
+    r, _ = resolve_role(i.guild, role)
+    if r is None:
+        return await i.response.send_message("I couldn't find that role.")
+    names = [m.name for m in r.members]
+    txt = ", ".join(f"`{n}`" for n in names[:60]) + (f" and {len(names) - 60} more" if len(names) > 60 else "")
+    await i.response.send_message(f"**{r.name}** has {len(names)} members" + (f": {txt}" if names else ""), allowed_mentions=_NOPING)
+
+
+@pcmd("poll", "moderation")
+@commands.has_permissions(moderate_members=True)
+async def poll(i: discord.Interaction, *, question: str):
+    """Start a yes/no poll: .poll Movie night on Friday?"""
+    e = discord.Embed(title=question[:250], description="Vote with the reactions below", color=0x5FC4A4)
+    msg = await i.channel.send(embed=e)
+    for em in ("👍", "👎"):
+        await msg.add_reaction(em)
+
+
+@pcmd("say", "moderation")
+@commands.has_permissions(moderate_members=True)
+async def say(i: discord.Interaction, *, text: str):
+    """Make the bot say something (no pings)"""
+    await i.channel.send(text[:1900], allowed_mentions=_NOPING)
+    try:
+        await i.ctx.message.delete()
+    except (discord.HTTPException, AttributeError):
+        pass
 
 
 # ====================================================================
@@ -3893,6 +3986,8 @@ def build_greeting(kind, member, guild, extra=None):
 
 
 async def send_greeting(kind, member, guild, extra=None):
+    if kind in ("welcome", "goodbye", "level"):    # removed from this bot (moderator-only)
+        return
     gc = gcfg(guild.id)
     ch = guild.get_channel(gc[f"{kind}_channel"]) if gc[f"{kind}_channel"] else None
     if not ch:
@@ -4212,14 +4307,10 @@ def setup_checklist(g):
     ro = lambda k: bool(g.get_role(gc.get(k) or 0))
     rows = [
         ("Log channel", ch("log_channel"), "security", "see everything the bot does"),
-        ("Welcome message", ch("welcome_channel"), "welcome", "greet new members"),
-        ("Goodbye message", ch("goodbye_channel"), "goodbye", "optional"),
-        ("Level-up messages", ch("level_channel"), "level", "announce level-ups"),
         ("Verification", ro("verify_role"), "verify", "stop raiders with a verify button"),
         ("Auto-role", ro("autorole"), "autorole", "give new members a role"),
         ("Rules panel", bool(gc.get("rules_panels")), "rules", "post your rules"),
         ("Role picker panel", bool(gc.get("panels")), "roles", "let members pick roles"),
-        ("Execute role", ro("execute_role"), "moderation", "pick or create a grey role"),
         ("Role security (High/Strict)", gc["role_sec"] != "normal", "rolesec", "stop mods handing out roles"),
         ("Spam/link/mention filter", any(gc["filters"].values()), "security", "turn at least one on"),
     ]
@@ -4231,16 +4322,11 @@ def setup_checklist(g):
 # ====================================================================
 DASH_PAGES = {
     "home": ("🏠", "Overview"),
-    "welcome": ("👋", "Welcome message"),
-    "goodbye": ("🚪", "Goodbye message"),
-    "level": ("📈", "Level-up message"),
     "verify": ("✅", "Verification"),
     "autorole": ("🎭", "Auto-role"),
     "roles": ("🎨", "Role picker panel"),
     "rules": ("📜", "Rules panel"),
-    "shop": ("🛒", "Shop"),
     "rolesec": ("🔐", "Role security"),
-    "moderation": ("🔨", "Moderation (.execute)"),
     "staff": ("👮", "Staff roles (mod / admin)"),
     "whitelist": ("🧱", "Anti-nuke whitelist"),
     "commands": ("🚫", "Command blocks"),
@@ -4381,15 +4467,10 @@ class DashView(discord.ui.View):
             e.title = "🏠 Server dashboard"
             e.description = "Choose a section in the menu below to set it up. Everything saves instantly."
             wl, gb, f = greet_cfg(gid, "welcome"), greet_cfg(gid, "goodbye"), gc["filters"]
-            e.add_field(name="👋 Welcome", value=f"{self._ch(gc['welcome_channel'])}\nEmbed: {_on(wl['on'])}")
-            e.add_field(name="🚪 Goodbye", value=f"{self._ch(gc['goodbye_channel'])}\nEmbed: {_on(gb['on'])}")
             e.add_field(name="✅ Verification",
                         value=f"Verified: {self._role(gc['verify_role'])}\n"
                               f"Unverified: {self._role(gc['unverified_role'], 'auto-created on setup')}")
-            lv = greet_cfg(gid, "level")
-            e.add_field(name="📈 Level-ups", value=f"{self._ch(gc['level_channel'])}\nEmbed: {_on(lv['on'])}")
             e.add_field(name="🎭 Auto-role", value=self._role(gc["autorole"]))
-            e.add_field(name="🔨 Execute role", value=self._role(gc.get("execute_role")))
             e.add_field(name="🛡️ Security",
                         value=f"Logs: {self._ch(gc['log_channel'])}\nSpam {_on(f['spam'])} · Link {_on(f['link'])}\n"
                               f"Mention {_on(f['mention'])}\nPrefix: `{gc['prefix']}`")
@@ -4780,10 +4861,6 @@ class DashView(discord.ui.View):
             async def mk_log(v, i):
                 await quick(v, i, quick_log_channel, "I couldn't create it (I need Manage Channels).")
             self.add_item(DashButton("⚡ Create #bot-logs", mk_log, row=1))
-        if not g.get_role(gc.get("execute_role") or 0):
-            async def mk_exec(v, i):
-                await quick(v, i, quick_execute_role, "I couldn't create it (I need Manage Roles).")
-            self.add_item(DashButton("⚡ Create grey Executed role", mk_exec, row=1))
 
     # ---------- role security ----------
     def _rolesec_controls(self):
@@ -5281,47 +5358,71 @@ DASH_HTML = r'''<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bot Dashboard</title>
 <style>
-:root{--bg:#1e1f22;--card:#2b2d31;--field:#383a40;--text:#f2f3f5;--mute:#b5bac1;--brand:#5865f2;--ok:#23a559;--bad:#da373c}
+:root{--bg:#161718;--s1:#1d1e20;--s2:#242527;--s3:#2c2d30;--line:rgba(236,236,232,.09);--text:#ecece8;--sub:#a6a8a3;--mute:#74766f;--acc:#5fc4a4;--accink:#0f1f19;--ok:#5fc4a4;--bad:#e5766c;--r:8px;--ease:cubic-bezier(.2,.7,.2,1)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-.wrap{max-width:780px;margin:0 auto;padding:14px}
-h1{font-size:20px;margin:0}
-.top{display:flex;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}
-.top .row{display:flex;gap:8px;align-items:center}
-.tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:10px}
-.tabs button{white-space:nowrap;background:var(--card)}
-.tabs button.on{background:var(--brand)}
-.card{background:var(--card);border-radius:10px;padding:14px}
-.field{margin-bottom:12px}
-.field label{display:block;font-weight:600;margin-bottom:4px}
-.field small{display:block;color:var(--mute);margin-top:3px}
-input[type=text],input[type=password],select,textarea{width:100%;background:var(--field);color:var(--text);border:1px solid #1e1f22;border-radius:6px;padding:9px;font:inherit}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 "Inter","Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.shell{display:grid;grid-template-columns:248px 1fr;min-height:100vh;max-width:1440px;margin:0 auto}
+.nav{padding:20px 16px;border-right:1px solid var(--line);position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
+.brand{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600;margin-bottom:16px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none}
+.nav select{margin-bottom:8px}
+.grp{font-size:12px;color:var(--mute);margin:20px 0 8px 8px}
+.nav .tab{display:block;width:100%;text-align:left;background:none;color:var(--sub);font-weight:400;padding:0 8px;height:32px;line-height:32px;border-radius:6px;margin-bottom:2px;border:1px solid transparent;transition:background-color .12s var(--ease),color .12s var(--ease)}
+.nav .tab:hover{background:var(--s2);color:var(--text)}
+.nav .tab.on{background:var(--s2);color:var(--text);border-color:var(--line)}
+.nav .out{margin-top:auto}
+.main{padding:32px;min-width:0;max-width:960px}
+h1{font-size:20px;font-weight:500;margin:0 0 24px}
+h3{font-size:15px;font-weight:500;margin:24px 0 8px}
+.card{background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:24px}
+.field{margin-bottom:16px}
+.field label{display:block;font-weight:500;margin-bottom:4px}
+.field small{display:block;color:var(--mute);margin-top:4px}
+input[type=text],input[type=password],select,textarea{width:100%;background:var(--s2);color:var(--text);border:1px solid var(--line);border-radius:var(--r);padding:8px 12px;font:inherit;transition:border-color .12s var(--ease)}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 textarea{resize:vertical}
-button{background:var(--brand);color:#fff;border:0;border-radius:6px;padding:9px 14px;font:inherit;font-weight:600;cursor:pointer}
-button.green{background:var(--ok)} button.red{background:var(--bad)} button.grey{background:var(--field)}
-.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
-.chk{display:flex;gap:8px;align-items:center;margin:6px 0;font-weight:500}
-.chk input{width:18px;height:18px}
-.preview{background:#313338;border-radius:8px;padding:12px;margin:8px 0 14px;white-space:pre-wrap;word-break:break-word}
-.preview .emb{border-left:4px solid var(--brand);background:#2b2d31;border-radius:4px;padding:10px;margin-top:6px}
-.preview .emb b{display:block;margin-bottom:4px}
-.preview .emb i{display:block;color:var(--mute);font-size:12px;margin-top:6px}
-.rrow{display:grid;grid-template-columns:1.3fr 70px 1.5fr;gap:6px;align-items:center;margin-bottom:6px}
-.sec{background:var(--field);border-radius:8px;padding:10px;margin-bottom:8px}
-.sec input,.sec textarea{margin-bottom:6px;background:#2b2d31}
-.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ok);padding:10px 16px;border-radius:8px;z-index:9;max-width:90vw}
-.toast.bad{background:var(--bad)}
-details{margin-top:8px;color:var(--mute)} code{background:var(--field);padding:1px 5px;border-radius:4px;color:var(--text)}
-.chip{background:var(--field);padding:3px 8px;margin:2px;font:12px monospace;font-weight:500}
-.login{max-width:340px;margin:18vh auto}
+button{background:var(--text);color:#161718;border:0;border-radius:var(--r);padding:8px 16px;font:inherit;font-weight:500;cursor:pointer;transition:opacity .12s var(--ease),background-color .12s var(--ease)}
+button:hover{opacity:.88} button:active{transform:scale(.98)}
+button.green{background:var(--acc);color:var(--accink)} button.red{background:transparent;color:var(--bad);border:1px solid rgba(229,118,108,.4)} button.grey{background:var(--s3);color:var(--text)}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.chk{display:flex;gap:8px;align-items:center;margin:8px 0;font-weight:400}
+.chk input{width:16px;height:16px;accent-color:var(--acc)}
+.preview{background:var(--s2);border:1px solid var(--line);border-radius:var(--r);padding:12px;margin:8px 0 16px;white-space:pre-wrap;word-break:break-word}
+.preview .emb{border-left:4px solid var(--acc);background:var(--s1);border-radius:4px;padding:12px;margin-top:8px}
+.preview .emb b{display:block;margin-bottom:4px;font-weight:500}
+.preview .emb i{display:block;color:var(--mute);font-size:12px;font-style:normal;margin-top:8px}
+.rrow{display:grid;grid-template-columns:1.3fr 72px 1.5fr;gap:8px;align-items:center;margin-bottom:8px}
+.sec{background:var(--s2);border:1px solid var(--line);border-radius:var(--r);padding:12px;margin-bottom:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.sec>code,.sec>input,.sec>textarea,.sec>.preview{flex:1 1 100%}
+.sec input,.sec textarea{background:var(--s1)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--text);color:#161718;padding:8px 16px;border-radius:var(--r);z-index:9;max-width:90vw;font-weight:500;animation:up .2s var(--ease)}
+.toast.bad{background:var(--bad);color:#1a0d0b}
+@keyframes up{from{opacity:0;transform:translate(-50%,6px)}}
+details{margin-top:8px;color:var(--sub)} summary{cursor:pointer}
+code{background:var(--s3);padding:1px 6px;border-radius:4px;color:var(--text);font:12px ui-monospace,Consolas,monospace}
+.chip{background:var(--s3);color:var(--sub);padding:2px 8px;margin:2px;font:12px ui-monospace,Consolas,monospace;font-weight:400;border:1px solid var(--line)}
+.login{max-width:360px;margin:20vh auto}
+h3.first,.card>div>p:first-child{margin-top:0}
+.list{margin-top:16px}
+.sec.warn{border-color:rgba(229,118,108,.4)}
+.pick{max-height:240px;overflow-y:auto;background:var(--s2);border:1px solid var(--line);border-radius:var(--r);padding:4px 12px;margin-top:8px}
+.pick .chk{margin:0;height:32px}
+.login h1{margin-bottom:8px}
+.login p{color:var(--sub);margin:0 0 16px}
+.stat{display:flex;align-items:center;gap:8px}
+.mono{font-family:ui-monospace,Consolas,monospace;color:var(--mute);font-size:12px}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;align-items:center}.nav .grp{display:none}.nav .tab{width:auto}.main{padding:16px}.card{padding:16px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
-<div class="wrap" id="app"></div>
+<div id="app"></div>
 <script>
 const S = {gid: null, data: null, tab: "home", guilds: []};
-const TABS = [["home","🏠 Overview"],["welcome","👋 Welcome"],["goodbye","🚪 Goodbye"],["level","📈 Levels"],["verify","✅ Verify"],["autorole","🎭 Auto-role"],
-              ["roles","🎨 Role panel"],["rules","📜 Rules"],["shop","🛒 Shop"],["rolesec","🔐 Role security"],["moderation","🔨 Moderation"],["staff","👮 Staff roles"],["whitelist","🧱 Whitelist"],["commands","🚫 Command blocks"],["tuning","⚙️ Numbers"],["security","🛡️ Security"]];
+const TABS = [["Server",[["home","Overview"],["rules","Rules"],["roles","Role panel"]]],
+  ["Access",[["verify","Verify"],["autorole","Auto-role"],["staff","Staff roles"],["whitelist","Whitelist"],["rolesec","Role security"]]],
+  ["Safety",[["commands","Command blocks"],["tuning","Numbers"],["security","Security"]]]];
+const TITLE = Object.fromEntries(TABS.flatMap(([g, t]) => t));
 const VARS = ["!user","!member","!member_ping","!info","{mention}","{user}","{user.name}","{user.display}","{user.id}","{user.avatar}","{user.created}",
               "{user.joined}","{server}","{server.id}","{server.icon}","{membercount}","{membercount.ordinal}","{newline}"];
 
@@ -5349,7 +5450,7 @@ function toast(msg, bad) {
   setTimeout(() => t.remove(), 4500);
 }
 async function run(fn, okMsg) {
-  try { const r = await fn(); toast((r && r.message) || okMsg || "Saved ✅"); }
+  try { const r = await fn(); toast((r && r.message) || okMsg || "Saved"); }
   catch (e) { if (e.message !== "login") toast(e.message, true); }
 }
 const field = (label, input, hint) => el("div", {class: "field"}, el("label", {}, label), input, hint ? el("small", {}, hint) : null);
@@ -5393,7 +5494,7 @@ function insertVar(v) {
 function chip(v) { return el("button", {type: "button", class: "chip", onclick: () => insertVar(v)}, v); }
 function sugBox(kind, msg) {
   const list = (S.data.suggestions || {})[kind] || [];
-  return el("div", {class: "field"}, el("label", {}, "💡 Suggestions"),
+  return el("div", {class: "field"}, el("label", {}, "Suggestions"),
     list.map((s) => el("div", {class: "sec"},
       el("code", {style: "white-space:pre-wrap;display:block;margin-bottom:6px"}, s),
       el("div", {class: "preview"}, sample(s)),
@@ -5407,7 +5508,7 @@ function showLogin() {
     try { await api("/login", {password: pw.value}); boot(); } catch (e) { toast(e.message, true); }
   };
   pw.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
-  $app().replaceChildren(el("div", {class: "card login"}, el("h1", {}, "🔐 Bot Dashboard"), el("p", {}, "Enter the password from your .env file."), pw, el("div", {class: "btns"}, btn("Log in", go))));
+  $app().replaceChildren(el("div", {class: "card login"}, el("h1", {}, "Bot dashboard"), el("p", {}, "Enter the password from your .env file"), pw, el("div", {class: "btns"}, btn("Log in", go))));
 }
 const $app = () => document.getElementById("app");
 
@@ -5425,13 +5526,16 @@ function render() {
   const gs = el("select", {onchange: (e) => { S.gid = e.target.value; load(); }});
   for (const g of S.guilds) gs.append(el("option", {value: g.id}, g.name));
   gs.value = S.gid;
-  const tabs = el("div", {class: "tabs"}, TABS.map(([k, l]) => el("button", {type: "button", class: S.tab === k ? "on" : "", onclick: () => { S.tab = k; render(); }}, l)));
-  const views = {welcome: () => greetTab("welcome"), goodbye: () => greetTab("goodbye"), level: () => greetTab("level"),
+const views = {welcome: () => greetTab("welcome"), goodbye: () => greetTab("goodbye"), level: () => greetTab("level"),
                  verify: verifyTab, autorole: autoroleTab, roles: rolesTab, rules: rulesTab,
                  home: homeTab, rolesec: rolesecTab, moderation: moderationTab, staff: staffTab, shop: shopTab, whitelist: whitelistTab, commands: commandsTab, tuning: confTab, security: securityTab};
-  $app().replaceChildren(
-    el("div", {class: "top"}, el("h1", {}, "⚙️ Bot Dashboard"), el("div", {class: "row"}, gs, btn("Log out", async () => { await api("/logout", {}); showLogin(); }, "grey"))),
-    tabs, el("div", {class: "card"}, views[S.tab]()));
+  const nav = el("div", {class: "nav"}, el("div", {class: "brand"}, el("span", {class: "dot"}), "Bot dashboard"), gs);
+  for (const [g, items] of TABS) {
+    nav.append(el("div", {class: "grp"}, g));
+    for (const [k, l] of items) nav.append(el("button", {type: "button", class: "tab" + (S.tab === k ? " on" : ""), onclick: () => { S.tab = k; render(); }}, l));
+  }
+  nav.append(el("button", {type: "button", class: "tab out", onclick: async () => { await api("/logout", {}); showLogin(); }}, "Log out"));
+  $app().replaceChildren(el("div", {class: "shell"}, nav, el("div", {class: "main"}, el("h1", {}, TITLE[S.tab]), el("div", {class: "card"}, views[S.tab]()))));
 }
 
 /* ---------- welcome / goodbye ---------- */
@@ -5459,11 +5563,11 @@ function greetTab(kind) {
     if (!on.input.checked) { prev.append(sample(msg.value) || "(empty)"); return; }
     if (ping && ping.input.checked && kind !== "goodbye") prev.append("@NewMember");
     const box = el("div", {class: "emb"});
-    box.style.borderLeftColor = /^#?[0-9a-f]{6}$/i.test(color.value.trim()) ? "#" + color.value.trim().replace("#", "") : "#5865f2";
+    box.style.borderLeftColor = /^#?[0-9a-f]{6}$/i.test(color.value.trim()) ? "#" + color.value.trim().replace("#", "") : "#5fc4a4";
     if (title.value) box.append(el("b", {}, sample(title.value)));
     box.append(sample(desc.value || msg.value) || "(empty)");
-    if (image.value) box.append(el("i", {}, "🖼️ image: " + sample(image.value)));
-    if (thumb.input.checked) box.append(el("i", {}, "👤 avatar thumbnail"));
+    if (image.value) box.append(el("i", {}, "Image: " + sample(image.value)));
+    if (thumb.input.checked) box.append(el("i", {}, "Avatar thumbnail"));
     if (footer.value) box.append(el("i", {}, sample(footer.value)));
     prev.append(box);
   }
@@ -5491,7 +5595,7 @@ function verifyTab() {
   const save = () => api(gpath("/settings"), {verify: {role: role.value || null, channel: ch.value || null, msg: msg.value}});
   const setup = (send) => () => run(async () => { await save(); const r = await api(gpath("/verify"), {send_panel: send}); await load(); return r; });
   return el("div", {}, el("p", {}, "New members get an ", el("b", {}, "Unverified"), " role (created automatically) and only see the verify channel. Pressing Verify gives your verified role and removes Unverified."),
-    el("p", {}, "⚠️ Setup hides every other channel from the Unverified role (only that role is changed)."),
+    el("p", {}, "Setup hides every other channel from the Unverified role (only that role is changed)."),
     field("Verified role (given after verifying)", role), field("Verify channel (where the panel is posted)", ch), field("Panel text", msg),
     el("div", {class: "btns"}, btn("Save", () => run(async () => { await save(); await load(); }), "grey"),
       btn("Set up & send panel", setup(true), "green"), btn("Re-lock channels", setup(false), "grey")));
@@ -5508,12 +5612,11 @@ function homeTab() {
   const cl = S.data.checklist, done = cl.filter((c) => c.ok).length, pp = S.data.perm_problems;
   const go = (page) => () => { S.tab = page; render(); };
   const quick = [];
-  if (!S.data.log_channel) quick.push(btn("⚡ Create a private #bot-logs channel", () => run(async () => { const r = await api(gpath("/settings"), {quick: "log_channel"}); await load(); return r; }), "green"));
-  if (!S.data.execute_role) quick.push(btn("⚡ Create the grey Executed role", () => run(async () => { const r = await api(gpath("/settings"), {quick: "execute_role"}); await load(); return r; }), "green"));
-  const rows = cl.map((c) => el("div", {class: "sec"}, (c.ok ? "✅ " : "⬜ ") + c.label + (c.ok ? "" : " - " + c.hint) + " ", btn(c.ok ? "Edit" : "Set up", go(c.page), c.ok ? "grey" : "green")));
-  return el("div", {}, el("h3", {}, "Setup progress: " + done + "/" + cl.length),
-    pp.length ? el("div", {class: "sec"}, "⚠️ I'm missing these permissions: " + pp.join(", ") + ". Give my role these in Server Settings > Roles.") : el("p", {}, "✅ I have every permission I need."),
-    el("div", {class: "btns"}, quick), el("br"), rows);
+  if (!S.data.log_channel) quick.push(btn("Create a private #bot-logs channel", () => run(async () => { const r = await api(gpath("/settings"), {quick: "log_channel"}); await load(); return r; }), "green"));
+  const rows = cl.map((c) => el("div", {class: "sec"}, (c.ok ? "Done: " : "To do: ") + c.label + (c.ok ? "" : " - " + c.hint) + " ", btn(c.ok ? "Edit" : "Set up", go(c.page), c.ok ? "grey" : "green")));
+  return el("div", {}, el("h3", {class: "first"}, "Setup progress " + done + "/" + cl.length),
+    pp.length ? el("div", {class: "sec warn"}, "I'm missing these permissions: " + pp.join(", ") + ". Give my role these in Server Settings > Roles") : el("p", {class: "stat"}, el("span", {class: "dot"}), "I have every permission I need"),
+    quick.length ? el("div", {class: "btns"}, quick) : null, el("div", {class: "list"}, rows));
 }
 function rolesecTab() {
   const d = S.data.role_sec;
@@ -5547,7 +5650,7 @@ function shopTab() {
   const items = Object.entries(S.data.shop);
   const roleName = (id) => { const r = S.data.roles.find((x) => x.id === String(id)); return r ? r.name : "role"; };
   const list = items.length ? items.map(([n, d]) => el("div", {class: "sec"}, el("b", {}, n), " - " + d.price + " coins" + (d.role ? " + role " + roleName(d.role) : "") + " ",
-    btn("Remove", () => run(async () => { await api(gpath("/settings"), {shop: {remove: n}}); await load(); }, "Removed ✅"), "red"))) : [el("p", {}, "The shop is empty.")];
+    btn("Remove", () => run(async () => { await api(gpath("/settings"), {shop: {remove: n}}); await load(); }, "Removed"), "red"))) : [el("p", {}, "The shop is empty.")];
   const name = text("", {maxlength: 80, placeholder: "VIP"}), price = text("", {maxlength: 8, placeholder: "500"}), role = roleSelect(null);
   return el("div", {}, el("p", {}, "Items members can buy with the buy command."), list, el("h3", {}, "Add or update an item"),
     field("Item name", name), field("Price (coins)", price), field("Role it gives (optional)", role),
@@ -5557,22 +5660,24 @@ function shopTab() {
 }
 function staffTab() {
   const pick = (cur) => {
-    const s = el("select", {multiple: "multiple", size: "8"});
-    for (const r of S.data.roles) { const o = el("option", {value: r.id}, r.name); if (cur.includes(r.id)) o.selected = true; s.append(o); }
-    return s;
+    const rows = S.data.roles.map((r) => ({id: r.id, c: check(r.name, cur.includes(r.id))}));
+    const q = text("", {placeholder: "Search roles"});
+    q.addEventListener("input", () => rows.forEach((x) => { x.c.style.display = x.c.textContent.toLowerCase().includes(q.value.toLowerCase()) ? "" : "none"; }));
+    const box = el("div", {}, q, el("div", {class: "pick"}, rows.map((x) => x.c)));
+    box.rows = rows; return box;
   };
   const mod = pick(S.data.staff.mod), adm = pick(S.data.staff.admin);
-  const vals = (s) => Array.from(s.selectedOptions).map((o) => o.value);
+  const vals = (b) => b.rows.filter((x) => x.c.input.checked).map((x) => x.id);
   return el("div", {}, el("p", {}, "Mods can use the moderation commands with limits: timeout 1 week at most, 2 warns per day, can't remove warnings, no strikes. Admins have full power. The server owner and the bot owner always do."),
-    field("Mod roles", mod, "Tap or Ctrl/Cmd+click to pick several. Nothing selected = none."),
-    field("Admin roles", adm, "Admins can also use .strike, .uns and .unw."),
+    field("Mod roles", mod, "Tick every role that counts as mod. Nothing ticked = none"),
+    field("Admin roles", adm, "Admins can also use .strike, .uns and .unw"),
     el("div", {class: "btns"}, btn("Save", () => run(async () => {
       await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm)}}); await load();
     }), "green")));
 }
 function whitelistTab() {
   const list = S.data.whitelist.length ? S.data.whitelist.map((u) => el("div", {class: "sec"}, u.name + " ",
-    btn("Remove", () => run(async () => { await api(gpath("/settings"), {whitelist: {remove: [u.id]}}); await load(); }, "Removed ✅"), "red"))) : [el("p", {}, "No roles are whitelisted.")];
+    btn("Remove", () => run(async () => { await api(gpath("/settings"), {whitelist: {remove: [u.id]}}); await load(); }, "Removed"), "red"))) : [el("p", {}, "No roles are whitelisted.")];
   const r = el("select", {}, el("option", {value: ""}, "— pick a role —"));
   for (const x of S.data.roles) r.append(el("option", {value: x.id}, x.name));
   return el("div", {}, el("p", {}, "Members with a whitelisted ROLE can do mass bans, kicks or deletes without being auto-banned by anti-nuke. The owner and the bot are always safe."), list,
@@ -5621,7 +5726,7 @@ function rolesTab() {
     el("div", {}, rows.map((x) => x.row)), el("br"),
     field("Channel", ch), field("Style", style), field("Mode", mode, "\"Pick one\" swaps the old role for the new one."),
     field("Title", title), field("Description", desc), field("Color", color),
-    el("div", {class: "btns"}, btn("🚀 Send panel", send, "green")));
+    el("div", {class: "btns"}, btn("Send panel", send, "green")));
 }
 
 /* ---------- rules panel ---------- */
@@ -5646,11 +5751,11 @@ function rulesTab() {
   const send = () => run(async () => api(gpath("/rules"), {channel: ch.value || null, title: title.value, color: color.value,
     image: image.value, body: body.value, sections}));
   return el("div", {}, el("p", {}, "An embed with a \"Make a selection\" dropdown. Each section opens privately for the member."),
-    el("div", {class: "btns"}, btn("📋 Load template", tpl, "grey")), el("br"),
+    el("div", {class: "btns"}, btn("Load template", tpl, "grey")), el("br"),
     field("Channel", ch), field("Title", title), field("Color", color), field("Image link (optional)", image),
     field("Panel text", body, "Discord markdown works: __**Title**__, > quote, `code`"),
     el("h3", {}, "Dropdown sections"), list,
-    el("div", {class: "btns"}, btn("➕ Add section", () => { if (sections.length < 25) { sections.push(["", ""]); draw(); } }, "grey"), btn("🚀 Send panel", send, "green")));
+    el("div", {class: "btns"}, btn("Add section", () => { if (sections.length < 25) { sections.push(["", ""]); draw(); } }, "grey"), btn("Send panel", send, "green")));
 }
 
 /* ---------- logs, filters, prefix ---------- */
@@ -6528,10 +6633,11 @@ async def run_trigger(message):
     return True
 
 
-@bot.group(name="c", invoke_without_command=True, extras={"cat": "triggers"}, help="Create things: .c tri")
-@trigger_user
+@bot.group(name="c", invoke_without_command=True, extras={"cat": "triggers"}, help="Create things: .c tri  •  .c r")
 async def c_group(ctx):
-    await ctx.send(f"Usage: `{ctx.clean_prefix}c tri $name reply text`", delete_after=15)
+    await ctx.send(f"`{ctx.clean_prefix}c tri $name reply text` — create a trigger\n"
+                   f"`{ctx.clean_prefix}c r role name color` — create a role, e.g. `{ctx.clean_prefix}c r kalo white`",
+                   delete_after=20)
 
 
 @c_group.command(name="tri", aliases=["trigger"], help="Create a trigger: .c tri $name reply text")
@@ -6798,7 +6904,7 @@ def _find_member(guild, idx, token):
                  help="Give one role to many people, no pings needed: .b a role name user1 user2 user3")
 @owner_only
 async def b_add(ctx, *, text: str):
-    words = text.split()
+    words = [w.strip('"') for w in re.findall(r'"[^"]*"|\S+', text)]  # "two words" = one name
     idx = _member_index(ctx.guild)
     role, rest = None, []
     for strict in (True, False):          # strict: the word after the role name must be a real member
@@ -6815,7 +6921,7 @@ async def b_add(ctx, *, text: str):
                               "(usernames, IDs or pings). I couldn't find the role at the start.")
     if role.managed or role.is_default() or role >= ctx.guild.me.top_role:
         return await ctx.send(f"I can't give **{role.name}** (managed, or above my role).")
-    ok, failed, unknown = 0, 0, []
+    ok, failed, unknown, done = 0, 0, [], []
     for tok in dict.fromkeys(rest):
         mem = _find_member(ctx.guild, idx, tok)
         if mem is None:
@@ -6825,9 +6931,12 @@ async def b_add(ctx, *, text: str):
             if role not in mem.roles:
                 await mem.add_roles(role, reason=f"Bulk add by {ctx.author}")
             ok += 1
+            done.append(mem.name)
         except discord.HTTPException:
             failed += 1
     msg = f"✅ **{role.name}** given to {ok} members"
+    if done:
+        msg += ": " + ", ".join(f"`{n}`" for n in done)
     if failed:
         msg += f" ({failed} failed)"
     if unknown:
@@ -6835,14 +6944,250 @@ async def b_add(ctx, *, text: str):
     await ctx.send(msg[:1900], allowed_mentions=discord.AllowedMentions.none())
 
 
+# ====================================================================
+# MORE STAFF COMMANDS: .c r  .mode  /announce  .sent  .note  .vm ...
+# ====================================================================
+COLOR_NAMES = {"white": 0xFFFFFF, "black": 0x010101, "red": 0xE74C3C, "green": 0x2ECC71, "blue": 0x3498DB,
+               "yellow": 0xF1C40F, "orange": 0xE67E22, "purple": 0x9B59B6, "pink": 0xFF6FB5, "grey": 0x95A5A6,
+               "gray": 0x95A5A6, "gold": 0xD4AF37, "teal": 0x1ABC9C, "cyan": 0x00D5FF, "brown": 0x8B5A2B,
+               "maroon": 0x800000, "navy": 0x1F3A93, "lime": 0x7CFC00, "sky": 0x87CEEB}
+# shortcut: Discord treats colour 0 as "no colour", so black is stored as #010101
+
+
+def parse_color(word):
+    w = word.lower().lstrip("#")
+    if w in COLOR_NAMES:
+        return COLOR_NAMES[w]
+    if re.fullmatch(r"[0-9a-f]{6}", w):
+        return int(w, 16)
+    return None
+
+
+@c_group.command(name="r", aliases=["role"], help="Create a role: .c r role name color (white, red, #ff8800 ...)")
+@commands.has_permissions(manage_roles=True)
+async def c_role(ctx, *, text: str):
+    words = text.split()
+    color = parse_color(words[-1]) if len(words) > 1 else None
+    name = " ".join(words[:-1] if color is not None else words)[:100]
+    try:
+        role = await ctx.guild.create_role(name=name, color=discord.Color(color or 0),
+                                           reason=f"Created by {ctx.author}")
+    except discord.HTTPException as e:
+        return await ctx.send(f"I couldn't create it: {e.text or e}")
+    await ctx.send(f"✅ Created role **{role.name}**" + (f" with colour `#{color:06X}`" if color is not None else ""),
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------- .mode — the bot owner talks through the bot ----------
+relay_mode = set()          # (guild id, user id); shortcut: in memory, a restart turns it off
+
+
+async def relay_message(message):
+    """Delete the owner's message and send it again as the bot. Commands still run normally."""
+    prefixes = await bot.get_prefix(message)
+    if message.content.startswith(tuple([prefixes] if isinstance(prefixes, str) else prefixes)):
+        return False
+    files = []
+    for a in message.attachments[:10]:
+        try:
+            files.append(await a.to_file())
+        except discord.HTTPException:
+            pass
+    if not message.content and not files and not message.stickers:
+        return False
+    ref = message.reference.resolved if message.reference and isinstance(message.reference.resolved, discord.Message) else None
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+    try:
+        kw = dict(content=message.content or None, files=files,
+                  allowed_mentions=discord.AllowedMentions(everyone=False, users=True, roles=True))
+        await (ref.reply(**kw, mention_author=False) if ref else message.channel.send(**kw))
+    except discord.HTTPException:
+        pass
+    return True
+
+
+@bot.command(name="mode", help="Talk through the bot: every message you send is deleted and re-sent by the bot. Run again to stop.")
+@owner_only
+async def mode(ctx):
+    key = (ctx.guild.id, ctx.author.id)
+    if key in relay_mode:
+        relay_mode.discard(key)
+        return await ctx.send("Mode off. Your messages are normal again.", delete_after=5)
+    relay_mode.add(key)
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+    await ctx.send(f"Mode on. Everything you type here is sent by the bot. `{ctx.clean_prefix}mode` again to stop.",
+                   delete_after=5)
+
+
+# ---------- /announce ----------
+@bot.tree.command(name="announce", description="Send a message as the bot (staff only)")
+@app_commands.describe(message="What to send. Use \\n for a new line", channel="Where to send it (default: here)",
+                       title="Optional: send it as an embed with this title", ping="Optional: @everyone, @here or a role")
+@app_commands.choices(ping=[app_commands.Choice(name=n, value=n) for n in ("none", "@everyone", "@here")])
+async def announce(i: discord.Interaction, message: str, channel: Optional[discord.TextChannel] = None,
+                   title: Optional[str] = None, ping: Optional[str] = "none", role: Optional[discord.Role] = None):
+    if not i.guild or not staff_level(i.guild, i.user):
+        return await i.response.send_message("Only staff (mod, admin or owner) can use this.", ephemeral=True)
+    channel = channel or i.channel
+    text = message.replace("\\n", "\n")
+    head = " ".join(x for x in ((ping if ping and ping != "none" else ""), (role.mention if role else "")) if x) or None
+    allowed = discord.AllowedMentions(everyone=bool(ping and ping != "none"), roles=[role] if role else False, users=True)
+    try:
+        if title:
+            e = discord.Embed(title=title[:256], description=text[:4000], color=0x5FC4A4)
+            await channel.send(content=head, embed=e, allowed_mentions=allowed)
+        else:
+            await channel.send(f"{head}\n{text}"[:2000] if head else text[:2000], allowed_mentions=allowed)
+    except discord.HTTPException:
+        return await i.response.send_message(f"I can't send messages in {channel.mention}.", ephemeral=True)
+    await i.response.send_message(f"Sent in {channel.mention}.", ephemeral=True)
+
+
+# ---------- .sent — every staff command and who can use it ----------
+STAFF_COMMANDS = [
+    ("Mod + Admin", [
+        ("to @user 10m reason", "Timeout (mods: max 1 week)"), ("untimeout @user", "Remove timeout"),
+        ("warn @user reason", "Warn (mods: 2 a day)"), ("warnlist @user", "See warns"),
+        ("r a @user role / r r @user role", "Add / remove a role"), ("move role > role", "Move everyone to a new role"),
+        ("c r name color", "Create a role"), ("purge 20", "Delete messages"), ("fnick @user name", "Change a nickname"),
+        ("note @user text / notes @user", "Private staff notes"), ("vm / vum / vkick @user", "Voice mute, unmute, disconnect"),
+        ("timeouts", "Who is timed out now"), ("snipe", "Last deleted message"), ("dm @user text", "DM as the bot"),
+        ("say text / poll question", "Speak or poll as the bot"), ("steal emoji name", "Add an emoji to the server"),
+        ("setlogs #channel", "Set the log channel"), ("/announce", "Announce as the bot")]),
+    ("Admin only", [("unw @user", "Remove warns"), ("strike @user reason / strike list", "Strikes (3 = owner told)"),
+                    ("uns @user last|first", "Remove a strike")]),
+    ("Owner only", [("b a role user1 user2", "Give one role to many"), ("mode", "Talk through the bot"),
+                    ("setup / load / start", "Backups"), ("tri setting", "Who can use triggers")]),
+]
+
+
+@bot.command(name="sent", aliases=["modcmds", "staffcmds"], help="List every staff command and who can use it")
+async def sent(ctx):
+    gc, p = gcfg(ctx.guild.id), ctx.clean_prefix
+    roles = lambda ids: ", ".join(r.mention for r in map(ctx.guild.get_role, ids) if r) or "not set"
+    e = discord.Embed(title="Staff commands", color=0x5FC4A4,
+                      description=f"**Mod roles:** {roles(gc['mod_roles'])}\n**Admin roles:** {roles(gc['admin_roles'])}\n"
+                                  "Set them in /dashboard → Staff roles.")
+    for group, cmds in STAFF_COMMANDS:
+        e.add_field(name=group, inline=False, value="\n".join(
+            f"`{c if c.startswith('/') else p + c}` — {d}" for c, d in cmds))
+    await ctx.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------- staff notes ----------
+def notes(gid):
+    return gcfg(gid).setdefault("notes", {})
+
+
+@bot.command(name="note", help="Add a private staff note: .note @user text")
+@commands.has_permissions(moderate_members=True)
+async def note(ctx, member: discord.Member, *, text: str):
+    lst = notes(ctx.guild.id).setdefault(str(member.id), [])
+    lst.append({"text": text[:300], "by": ctx.author.id, "time": int(time.time())})
+    del lst[:-25]
+    mark_dirty()
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+    await ctx.send(f"Note saved for **{member.name}** ({len(lst)} total).", delete_after=8,
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="notes", help="See staff notes: .notes @user  •  .notes @user clear (admins)")
+@commands.has_permissions(moderate_members=True)
+async def notes_cmd(ctx, member: discord.Member, action: str = ""):
+    d = notes(ctx.guild.id)
+    if action.lower() == "clear":
+        if staff_level(ctx.guild, ctx.author) not in ("owner", "admin"):
+            return await ctx.send("Only admins can clear notes.")
+        d.pop(str(member.id), None)
+        mark_dirty()
+        return await ctx.send(f"Notes cleared for **{member.name}**.", allowed_mentions=discord.AllowedMentions.none())
+    lst = d.get(str(member.id), [])
+    if not lst:
+        return await ctx.send(f"No notes for **{member.name}**.", allowed_mentions=discord.AllowedMentions.none())
+    e = discord.Embed(title=f"Notes · {member.name}", color=0x2C2D30, description="\n".join(
+        f"**{n + 1}.** {x['text']} — <@{x['by']}> <t:{x['time']}:R>" for n, x in enumerate(lst[-15:])))
+    await ctx.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------- voice ----------
+async def _voice(ctx, member, what):
+    if not member.voice or not member.voice.channel:
+        return await ctx.send(f"**{member.name}** isn't in a voice channel.", allowed_mentions=discord.AllowedMentions.none())
+    if not can_act(PI(ctx), member):
+        return
+    try:
+        if what == "kick":
+            await member.move_to(None, reason=f"Voice kick by {ctx.author}")
+        else:
+            await member.edit(mute=(what == "mute"), reason=f"Voice {what} by {ctx.author}")
+    except discord.HTTPException:
+        return await ctx.send("I don't have permission to do that.")
+    await ctx.send(f"✅ {dict(mute='Voice muted', unmute='Voice unmuted', kick='Disconnected')[what]} **{member.name}**.",
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="vm", aliases=["vmute"], help="Server-mute someone in voice: .vm @user")
+@commands.has_permissions(mute_members=True)
+async def vm(ctx, member: discord.Member):
+    await _voice(ctx, member, "mute")
+
+
+@bot.command(name="vum", aliases=["vunmute"], help="Un-mute someone in voice: .vum @user")
+@commands.has_permissions(mute_members=True)
+async def vum(ctx, member: discord.Member):
+    await _voice(ctx, member, "unmute")
+
+
+@bot.command(name="vkick", aliases=["vk", "disconnect"], help="Disconnect someone from voice: .vkick @user")
+@commands.has_permissions(move_members=True)
+async def vkick(ctx, member: discord.Member):
+    await _voice(ctx, member, "kick")
+
+
+@bot.command(name="timeouts", aliases=["muted"], help="List everyone who is timed out right now")
+@commands.has_permissions(moderate_members=True)
+async def timeouts(ctx):
+    now = discord.utils.utcnow()
+    lst = [m for m in ctx.guild.members if m.timed_out_until and m.timed_out_until > now]
+    if not lst:
+        return await ctx.send("Nobody is timed out.")
+    await ctx.send(f"**{len(lst)} timed out:**\n" + "\n".join(
+        f"`{m.name}` — ends {discord.utils.format_dt(m.timed_out_until, 'R')}" for m in lst[:30]),
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="steal", aliases=["addemoji"], help="Add an emoji to this server: .steal <emoji> [name]")
+@commands.has_permissions(manage_emojis=True)
+async def steal(ctx, emoji: discord.PartialEmoji, name: Optional[str] = None):
+    if not emoji.id:
+        return await ctx.send("That's a normal emoji. Use a custom one from another server.")
+    try:
+        new = await ctx.guild.create_custom_emoji(name=(name or emoji.name)[:32], image=await emoji.read(),
+                                                  reason=f"Added by {ctx.author}")
+    except discord.HTTPException as e:
+        return await ctx.send(f"I couldn't add it: {e.text or e}")
+    await ctx.send(f"✅ Added {new} as `:{new.name}:`")
+
+
 KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg", "wmsg", "mmsg", "ttmsg",
                  "help", "purge", "fnick", "memberinfo", "ping", "dm", "afk",
-                 "setup", "load", "start", "c", "tri", "strike", "uns", "setlogs", "move", "b"}
+                 "setup", "load", "start", "c", "tri", "strike", "uns", "setlogs", "move", "b",
+                 "dice", "8ball", "choose", "rps", "calc", "remind", "botinfo", "roleinfo", "rolemembers", "poll", "say",
+                 "snipe", "membercount", "mode", "sent", "note", "notes", "vm", "vum", "vkick", "timeouts", "steal"}
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
 for _c in list(bot.tree.get_commands()):
-    if _c.name not in ("dashboard", "help"):    # anti-nuke / anti-raid / setup live in the dashboard only
+    if _c.name not in ("dashboard", "help", "announce"):    # anti-nuke / anti-raid / setup live in the dashboard only
         bot.tree.remove_command(_c.name)
 
 
