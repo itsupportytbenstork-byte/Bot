@@ -228,7 +228,7 @@ DEFAULT_GCFG = {
     "filters": {"spam": False, "link": False, "mention": False},
     "economy": {}, "shop": {}, "ntc": {},
     "level_channel": None, "level_msg": "🎉 {mention} just reached **level {level}**!",
-    "execute_role": None, "msg_days": {}, "mod_roles": [], "admin_roles": [], "cc_roles": [], "strikes": {},
+    "execute_role": None, "msg_days": {}, "mod_roles": [], "admin_roles": [], "cc_roles": [], "ccm_roles": [], "strikes": {},
     "role_sec": "normal", "role_sec_roles": [], "role_sec_warn": True, "role_sec_revert": True,
     "role_sec_reason": "Trying to add or remove role from !user",
     "sec_level": "low", "sec_strip": 3, "sec_stripped": {}, "cmd_perms": {},
@@ -4349,6 +4349,7 @@ DASH_PAGES = {
     "rules": ("📜", "Rules panel"),
     "rolesec": ("🔐", "Role security"),
     "staff": ("👮", "Staff roles (mod / admin)"),
+    "creators": ("🎥", "Creators & YouTube alerts"),
     "whitelist": ("🧱", "Anti-nuke whitelist"),
     "commands": ("🚫", "Command blocks"),
     "tuning": ("⚙️", "Numbers & limits"),
@@ -4640,8 +4641,20 @@ class DashView(discord.ui.View):
                         value=_clip(" ".join(f"<@&{r}>" for r in gc["mod_roles"]) or "none", 1000))
             e.add_field(name="👑 Admin roles", inline=False,
                         value=_clip(" ".join(f"<@&{r}>" for r in gc["admin_roles"]) or "none", 1000))
-            e.add_field(name="🎥 CC roles (can use /sent)", inline=False,
-                        value=_clip(" ".join(f"<@&{r}>" for r in gc["cc_roles"]) or "none", 1000))
+
+        elif p == "creators":
+            y = yt_cfg(self.guild.id)
+            e.title = "🎥 Creators & YouTube alerts"
+            e.description = ("**CC** roles can share a video with `/sent`.\n"
+                             "**CCM** roles link YouTube channels with `/ytlink`; new uploads are then posted "
+                             "automatically (thumbnail + title button, no link, no ping).")
+            e.add_field(name="🎥 CC roles", value=_clip(" ".join(f"<@&{r}>" for r in gc["cc_roles"]) or "none", 1000))
+            e.add_field(name="🎬 CCM roles", value=_clip(" ".join(f"<@&{r}>" for r in gc["ccm_roles"]) or "none", 1000))
+            e.add_field(name="📺 Alert channel", value=f"<#{y['channel']}>" if y["channel"] else "off", inline=False)
+            e.add_field(name="📝 Extra text", value=_clip(y.get("text") or "none", 1000), inline=False)
+            e.add_field(name=f"🔗 Linked channels ({len(y['feeds'])})", inline=False,
+                        value=_clip("\n".join(f"• {f.get('name') or c}" + (f" — <@{f['by']}>" if f.get("by") else "")
+                                               for c, f in y["feeds"].items()) or "none", 1000))
 
         elif p == "commands":
             e.title = "🚫 Command blocks"
@@ -4689,6 +4702,8 @@ class DashView(discord.ui.View):
             self._whitelist_controls()
         elif p == "staff":
             self._staff_controls()
+        elif p == "creators":
+            self._creator_controls()
         elif p == "commands":
             self._commands_controls()
         elif p == "verify":
@@ -5033,8 +5048,72 @@ class DashView(discord.ui.View):
         self.add_item(DashRole("Pick the ADMIN roles...", maker("admin_roles"), row=2, max_values=10))
         self.add_item(clearer("mod_roles", "Clear mod roles", 3))
         self.add_item(clearer("admin_roles", "Clear admin roles", 3))
-        self.add_item(clearer("cc_roles", "Clear CC roles", 3))
-        self.add_item(DashRole("Pick the CC (content creator) roles...", maker("cc_roles"), row=4, max_values=10))
+
+    # ---------- creators: CC / CCM roles + YouTube alerts ----------
+    def _creator_controls(self):
+        gid = self.guild.id
+        y = yt_cfg(gid)
+
+        def maker(key):
+            def setter(v, ids):
+                gcfg(gid)[key] = [r for r in ids if r != gid][:10]
+                save_cfg()
+            return setter
+
+        def set_ch(v, cid):
+            y["channel"] = cid
+            save_cfg()
+
+        async def alerts_off(v, i):
+            y["channel"] = None
+            save_cfg()
+            await v.refresh(i)
+
+        async def edit_text(v, i):
+            async def done(i2, vals):
+                y["text"] = vals[0]
+                save_cfg()
+                await v.refresh(i2)
+            await i.response.send_modal(DashModal("Alert extra text", [
+                dict(label="Text sent with every new upload (no pings)", default=y.get("text", ""), long=True, max=500,
+                     placeholder="New video is out! Go watch 👇")], done))
+
+        async def add_channel(v, i):
+            async def done(i2, vals):
+                await i2.response.defer(ephemeral=True)
+                res = await yt_resolve(vals[0])
+                if not res:
+                    return await i2.followup.send("I couldn't find that YouTube channel.", ephemeral=True)
+                y["feeds"][res[0]] = {"by": None, "name": res[1], "last": res[2]}
+                save_cfg()
+                await i2.followup.send(f"Linked **{res[1]}** ✅ (press any button to refresh)", ephemeral=True)
+            await i.response.send_modal(DashModal("Link a YouTube channel", [
+                dict(label="Channel link or @handle", required=True, max=200, placeholder="https://youtube.com/@name")], done))
+
+        async def remove_channel(v, i):
+            async def done(i2, vals):
+                t = vals[0].lower()
+                gone = [c for c, f in y["feeds"].items() if t and (t == c.lower() or t == (f.get("name") or "").lower())]
+                for c in gone:
+                    del y["feeds"][c]
+                save_cfg()
+                await v.refresh(i2)
+            await i.response.send_modal(DashModal("Unlink a YouTube channel", [
+                dict(label="Channel name (as listed) or its UC id", required=True, max=100)], done))
+
+        self.add_item(DashRole("Pick the CC roles (can use /sent)...", maker("cc_roles"), row=1, max_values=10))
+        self.add_item(DashRole("Pick the CCM roles (can use /ytlink)...", maker("ccm_roles"), row=2, max_values=10))
+        self.add_item(DashChannel("Pick the YouTube alert channel...", set_ch, row=3))
+        self.add_item(DashButton("➕ Link channel", add_channel, discord.ButtonStyle.success, row=4))
+        self.add_item(DashButton("➖ Unlink", remove_channel, row=4))
+        self.add_item(DashButton("📝 Extra text", edit_text, row=4))
+        self.add_item(DashButton("🔕 Alerts off", alerts_off, row=4))
+        self.add_item(DashButton("Clear CC/CCM", lambda v, i: clear_both(v, i), discord.ButtonStyle.danger, row=4))
+
+        async def clear_both(v, i):
+            gcfg(gid)["cc_roles"], gcfg(gid)["ccm_roles"] = [], []
+            save_cfg()
+            await v.refresh(i)
 
     # ---------- anti-nuke whitelist ----------
     def _whitelist_controls(self):
@@ -5365,8 +5444,8 @@ class DashView(discord.ui.View):
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def dashboard(i: discord.Interaction):
-    if not i.user.guild_permissions.administrator:
-        return await i.response.send_message("Only admins can open the dashboard.", ephemeral=True)
+    if staff_level(i.guild, i.user) != "owner":
+        return await i.response.send_message("Only the server owner or the bot owner can open the dashboard.", ephemeral=True)
     v = DashView(i.user.id, i.guild)
     await i.response.send_message(embed=v.embed(), view=v, ephemeral=True)
 
@@ -5725,14 +5804,15 @@ function staffTab() {
     const box = el("div", {}, q, el("div", {class: "pick"}, rows.map((x) => x.c)));
     box.rows = rows; return box;
   };
-  const mod = pick(S.data.staff.mod), adm = pick(S.data.staff.admin), cc = pick(S.data.staff.cc || []);
+  const mod = pick(S.data.staff.mod), adm = pick(S.data.staff.admin), cc = pick(S.data.staff.cc || []), ccm = pick(S.data.staff.ccm || []);
   const vals = (b) => b.rows.filter((x) => x.c.input.checked).map((x) => x.id);
   return el("div", {}, el("p", {}, "Mods can use the moderation commands with limits: timeout 1 week at most, 2 warns per day, can't remove warnings, no strikes. Admins have full power. The server owner and the bot owner always do."),
     field("Mod roles", mod, "Tick every role that counts as mod. Nothing ticked = none"),
     field("Admin roles", adm, "Admins can also use .strike, .unstrike and .unwarn"),
     field("CC roles", cc, "Content creators: can use /sent to share their YouTube videos"),
+    field("CCM roles", ccm, "Creator managers: can use /ytlink to link channels for auto upload alerts"),
     el("div", {class: "btns"}, btn("Save", () => run(async () => {
-      await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm), cc: vals(cc)}}); await load();
+      await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm), cc: vals(cc), ccm: vals(ccm)}}); await load();
     }), "green")));
 }
 function whitelistTab() {
@@ -5836,14 +5916,15 @@ function cmdlistTab() {
 
 /* ---------- YouTube alerts ---------- */
 function youtubeTab() {
-  const y = S.data.yt, ch = chSelect(y.channel), add = text("", {placeholder: "https://youtube.com/@channel"});
+  const y = S.data.yt, ch = chSelect(y.channel), add = text("", {placeholder: "https://youtube.com/@channel"}), extra = area(y.text, 2);
   const list = y.feeds.length ? y.feeds.map((f) => el("div", {class: "sec"}, el("b", {}, f.name), el("span", {class: "mono"}, f.by ? " linked by " + f.by : " added from dashboard"),
     el("span", {style: "margin-left:auto"}, btn("Remove", () => run(async () => { await api(gpath("/settings"), {yt: {remove: f.id}}); await load(); }, "Removed"), "red"))))
     : [el("p", {class: "mono"}, "No channels linked yet.")];
   return el("div", {}, el("p", {}, "New uploads from linked channels are posted automatically as a thumbnail card with a title button. No link text, and nobody gets pinged. Checked every 10 minutes."),
-    el("p", {}, "CCs link their own channel with ", el("code", {}, "/ytlink"), " (one each, ", el("code", {}, "/ytlink off"), " to unlink) and share single videos with ", el("code", {}, "/sent"), ". Pick the CC roles in Staff roles."),
+    el("p", {}, "CCM roles link channels with ", el("code", {}, "/ytlink"), " (the same link again unlinks it). CC roles share single videos with ", el("code", {}, "/sent"), ". Pick CC and CCM roles in Staff roles."),
     field("Alert channel", ch, "Where new uploads are posted. None = alerts off"),
-    el("div", {class: "btns"}, btn("Save", () => run(async () => { await api(gpath("/settings"), {yt: {channel: ch.value || null}}); await load(); }), "green")),
+    field("Extra text", extra, "Sent above every new upload card. Nobody gets pinged"),
+    el("div", {class: "btns"}, btn("Save", () => run(async () => { await api(gpath("/settings"), {yt: {channel: ch.value || null, text: extra.value}}); await load(); }), "green")),
     el("h3", {}, "Linked channels (" + y.feeds.length + ")"), el("div", {}, list),
     field("Add a channel", add, "Channel link or @handle"),
     el("div", {class: "btns"}, btn("Add", () => run(async () => { const r = await api(gpath("/settings"), {yt: {add: add.value}}); await load(); return r; }), "grey")));
@@ -6027,7 +6108,7 @@ async def _web_guild_data(request):
         "conf_fields": [{"id": x, "label": CONF_LABELS[x], "group": t} for t, ids in CONF_MODAL_GROUPS for x in ids],
         "shop": gc["shop"],
         "staff": {"mod": [str(r) for r in gc["mod_roles"]], "admin": [str(r) for r in gc["admin_roles"]],
-                  "cc": [str(r) for r in gc["cc_roles"]]},
+                  "cc": [str(r) for r in gc["cc_roles"]], "ccm": [str(r) for r in gc["ccm_roles"]]},
         "whitelist": [{"id": str(u), "name": (g.get_role(u).name if g.get_role(u) else f"Role {u}")}
                       for u in gc["whitelist_roles"]],
         "ntc": {c: cs for c, cs in gc["ntc"].items() if cs}, "categories": CAT_LABELS,
@@ -6039,7 +6120,7 @@ async def _web_guild_data(request):
         "prefix": gc["prefix"], "filters": gc["filters"], "raid": raid_until.get(g.id, 0) > time.time(),
         "verify": {"role": _sid(gc["verify_role"]), "channel": _sid(gc.get("verify_channel")),
                    "msg": gc.get("verify_msg") or "", "unverified": _sid(gc.get("unverified_role"))},
-        "yt": {"channel": _sid(yt_cfg(g.id)["channel"]),
+        "yt": {"channel": _sid(yt_cfg(g.id)["channel"]), "text": yt_cfg(g.id).get("text", ""),
                "feeds": [{"id": c, "name": f.get("name") or c,
                           "by": (m.display_name if (m := g.get_member(f["by"])) else "left the server") if f.get("by") else None}
                          for c, f in yt_cfg(g.id)["feeds"].items()]},
@@ -6111,7 +6192,7 @@ async def web_settings(request):
             gc["shop"][name] = {"price": price, "role": r.id if r else None}
     stb = body.get("staff")
     if isinstance(stb, dict):
-        for key, field_ in (("mod", "mod_roles"), ("admin", "admin_roles"), ("cc", "cc_roles")):
+        for key, field_ in (("mod", "mod_roles"), ("admin", "admin_roles"), ("cc", "cc_roles"), ("ccm", "ccm_roles")):
             if key in stb:
                 ids = []
                 for x in stb[key] or []:
@@ -6190,6 +6271,8 @@ async def web_settings(request):
         if "channel" in ytb:
             ch = web_channel(g, ytb["channel"])
             y["channel"] = ch.id if ch else None
+        if "text" in ytb:
+            y["text"] = str(ytb["text"] or "")[:500]
         if ytb.get("remove"):
             y["feeds"].pop(str(ytb["remove"]), None)
         if ytb.get("add"):
@@ -7199,8 +7282,13 @@ def yt_card(vid, title, author, footer, icon=None):
     return e, v
 
 
+def is_ccm(guild, member):
+    return bool(member and ({r.id for r in member.roles} & set(gcfg(guild.id)["ccm_roles"])
+                            or staff_level(guild, member) == "owner"))
+
+
 def is_cc(guild, member):
-    return bool(member and ({r.id for r in member.roles} & set(gcfg(guild.id)["cc_roles"])
+    return bool(member and ({r.id for r in member.roles} & set(gcfg(guild.id)["cc_roles"] + gcfg(guild.id)["ccm_roles"])
                             or staff_level(guild, member) in ("owner", "admin")))
 
 
@@ -7307,12 +7395,12 @@ async def yt_check_guild(g):
         save_cfg()
         if last is None or not new:
             continue                    # first check only remembers the newest video
-        if f.get("by") and not is_cc(g, g.get_member(f["by"])):
-            continue                    # owner lost the CC role: stay quiet
+        if f.get("by") and not is_ccm(g, g.get_member(f["by"])):
+            continue                    # whoever linked it lost the CCM role: stay quiet
         for vid, title in reversed(new[:3]):
             e, v = yt_card(vid, title, name, "📺 New upload")
             try:
-                await ch.send(embed=e, view=v, allowed_mentions=discord.AllowedMentions.none())
+                await ch.send(content=y.get("text") or None, embed=e, view=v, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 return
         await asyncio.sleep(1)
@@ -7329,28 +7417,24 @@ async def yt_loop():
         await asyncio.sleep(YT_EVERY)
 
 
-@bot.tree.command(name="ytlink", description="Link your YouTube channel: new uploads get posted automatically (CC only)")
-@app_commands.describe(channel="Your channel link or @handle. Type off to unlink")
+@bot.tree.command(name="ytlink", description="Link a YouTube channel for auto upload alerts (CCM only). Same link again = unlink")
+@app_commands.describe(channel="Channel link or @handle. Send a linked one again to unlink it")
 async def ytlink(i: discord.Interaction, channel: str):
-    if not i.guild or not is_cc(i.guild, i.user):
-        return await i.response.send_message("Only CC roles can use this.", ephemeral=True)
+    if not i.guild or not is_ccm(i.guild, i.user):
+        return await i.response.send_message("Only CCM roles can use this.", ephemeral=True)
     y = yt_cfg(i.guild.id)
-    mine = [c for c, f in y["feeds"].items() if f.get("by") == i.user.id]
-    if channel.strip().lower() == "off":
-        for c in mine:
-            del y["feeds"][c]
-        save_cfg()
-        return await i.response.send_message("Unlinked. Your uploads won't be posted anymore.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     res = await yt_resolve(channel)
     if not res:
         return await i.followup.send("I couldn't find that YouTube channel. Send the channel link or @handle.", ephemeral=True)
     cid, name, newest = res
-    for c in mine:                      # one channel per CC: the new one replaces the old
-        y["feeds"].pop(c, None)
+    if cid in y["feeds"]:
+        del y["feeds"][cid]
+        save_cfg()
+        return await i.followup.send(f"Unlinked **{name}**. Its uploads won't be posted anymore.", ephemeral=True)
     y["feeds"][cid] = {"by": i.user.id, "name": name, "last": newest}
     save_cfg()
-    where = f"<#{y['channel']}>" if y["channel"] else "the alert channel (an admin still has to pick it in /dashboard → YouTube alerts)"
+    where = f"<#{y['channel']}>" if y["channel"] else "the alert channel (the owner still has to pick it in /dashboard → Creators)"
     await i.followup.send(f"Linked **{name}** ✅ New uploads will be posted in {where}.", ephemeral=True)
 
 
@@ -7383,7 +7467,11 @@ STAFF_COMMANDS = [
     ("Admin only", [("unwarn @user", "Remove warns"), ("strike @user reason / strike list", "Strikes (3 = owner told)"),
                     ("unstrike @user last|first", "Remove a strike")]),
     ("Owner only", [("bulk add role user1 user2", "Give one role to many"), ("mode", "Talk through the bot"),
-                    ("setup / load / start", "Backups"), ("triggers setting", "Who can use triggers")]),
+                    ("setup / load / start", "Backups"), ("triggers setting", "Who can use triggers"),
+                    ("/dashboard", "All settings (also the web dashboard)"), ("/nuke @user 10", "Ping someone up to 10 times (bot owner)")]),
+    ("CC (content creators)", [("/sent link", "Share a YouTube video as a thumbnail card")]),
+    ("CCM (creator managers)", [("/ytlink channel", "Link a channel for auto upload alerts (same link again = unlink)"),
+                                ("/sent link", "Share a YouTube video")]),
 ]
 
 
@@ -7393,7 +7481,8 @@ async def sent(ctx):
     roles = lambda ids: ", ".join(r.mention for r in map(ctx.guild.get_role, ids) if r) or "not set"
     e = discord.Embed(title="Staff commands", color=0x5FC4A4,
                       description=f"**Mod roles:** {roles(gc['mod_roles'])}\n**Admin roles:** {roles(gc['admin_roles'])}\n"
-                                  "Set them in /dashboard → Staff roles.")
+                                  f"**CC roles:** {roles(gc['cc_roles'])}\n**CCM roles:** {roles(gc['ccm_roles'])}\n"
+                                  "Set them in /dashboard → Staff roles and Creators.")
     for group, cmds in STAFF_COMMANDS:
         e.add_field(name=group, inline=False, value="\n".join(
             f"`{c if c.startswith('/') else p + c}` — {d}" for c, d in cmds))
