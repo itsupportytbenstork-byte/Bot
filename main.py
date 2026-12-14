@@ -5362,7 +5362,7 @@ DASH_HTML = r'''<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bot Dashboard</title>
 <style>
-:root{--bg:#161718;--s1:#1d1e20;--s2:#242527;--s3:#2c2d30;--line:rgba(236,236,232,.09);--text:#ecece8;--sub:#a6a8a3;--mute:#74766f;--acc:#5fc4a4;--accink:#0f1f19;--ok:#5fc4a4;--bad:#e5766c;--r:8px;--ease:cubic-bezier(.2,.7,.2,1)}
+:root{--bg:#121315;--s1:#1a1b1e;--s2:#222327;--s3:#2b2c31;--line:rgba(236,236,232,.08);--text:#ecece8;--sub:#a6a8a3;--mute:#7c7e77;--acc:#5fc4a4;--accink:#0f1f19;--ok:#5fc4a4;--bad:#e5766c;--r:8px;--ease:cubic-bezier(.2,.7,.2,1)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 "Inter","Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
 .shell{display:grid;grid-template-columns:248px 1fr;min-height:100vh;max-width:1440px;margin:0 auto}
@@ -5415,15 +5415,34 @@ h3.first,.card>div>p:first-child{margin-top:0}
 .login p{color:var(--sub);margin:0 0 16px}
 .stat{display:flex;align-items:center;gap:8px}
 .mono{font-family:ui-monospace,Consolas,monospace;color:var(--mute);font-size:12px}
-@media(max-width:760px){.shell{grid-template-columns:1fr}.nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;align-items:center}.nav .grp{display:none}.nav .tab{width:auto}.main{padding:16px}.card{padding:16px}}
+body{background:radial-gradient(1200px 500px at 70% -10%,rgba(95,196,164,.07),transparent 60%),var(--bg)}
+.nav{background:rgba(18,19,21,.6);backdrop-filter:blur(8px)}
+.nav .tab.on{box-shadow:inset 2px 0 0 var(--acc)}
+.dot{box-shadow:0 0 0 3px rgba(95,196,164,.18)}
+.head{display:flex;align-items:center;gap:12px;margin-bottom:24px}.head h1{margin:0}
+.pill{font-size:12px;color:var(--sub);background:var(--s2);border:1px solid var(--line);border-radius:999px;padding:2px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:50%}
+.card{box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 12px 32px -16px rgba(0,0,0,.6);animation:fade .18s var(--ease)}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}}
+.sec{transition:border-color .12s var(--ease)} .sec:hover{border-color:rgba(236,236,232,.16)}
+.field label{font-size:13px;color:var(--text)}
+.cmd{display:grid;grid-template-columns:auto 1fr auto;gap:4px 12px;align-items:baseline;padding:10px 4px;border-bottom:1px solid var(--line)}
+.cmd .mono{grid-column:2}.cmd .cdesc{grid-column:1/3;color:var(--sub)}.cmd code{font-size:13px}
+.cmd .tag{grid-column:3;grid-row:1;font-size:11px;color:var(--mute);border:1px solid var(--line);border-radius:999px;padding:0 8px}
+.badge{font-size:11px;border-radius:999px;padding:1px 8px;border:1px solid var(--line)}.badge.ok{color:var(--ok);border-color:rgba(95,196,164,.35)}.badge.todo{color:#e3b35f;border-color:rgba(227,179,95,.35)}
+.bar{height:6px;background:var(--s3);border-radius:999px;overflow:hidden;margin:0 0 16px}.bar i{display:block;height:100%;background:var(--acc);transition:width .3s var(--ease)}
+.loading{display:flex;gap:10px;align-items:center;justify-content:center;height:60vh;color:var(--sub)}
+.spin{width:16px;height:16px;border:2px solid var(--s3);border-top-color:var(--acc);border-radius:50%;animation:rot .7s linear infinite}
+@keyframes rot{to{transform:rotate(360deg)}}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;align-items:center}.nav .grp{display:none}.nav .tab{width:auto;margin:0}.nav .out{margin-top:0}.nav select{flex:1 1 100%}.main{padding:16px}.card{padding:16px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
 <div id="app"></div>
 <script>
-const S = {gid: null, data: null, tab: "home", guilds: []};
-const TABS = [["Server",[["home","Overview"],["rules","Rules"],["roles","Role panel"]]],
+const S = {gid: null, data: null, tab: (location.hash.slice(1) || "home"), guilds: [], cache: {}};
+const TABS = [["Server",[["home","Overview"],["cmdlist","All commands"],["rules","Rules"],["roles","Role panel"]]],
+  ["Creators",[["youtube","YouTube alerts"]]],
   ["Access",[["verify","Verify"],["autorole","Auto-role"],["staff","Staff roles"],["whitelist","Whitelist"],["rolesec","Role security"]]],
   ["Safety",[["commands","Command blocks"],["tuning","Numbers"],["security","Security"]]]];
 const TITLE = Object.fromEntries(TABS.flatMap(([g, t]) => t));
@@ -5454,8 +5473,10 @@ function toast(msg, bad) {
   setTimeout(() => t.remove(), 4500);
 }
 async function run(fn, okMsg) {
+  S.saving = true;
   try { const r = await fn(); toast((r && r.message) || okMsg || "Saved"); }
   catch (e) { if (e.message !== "login") toast(e.message, true); }
+  finally { S.saving = false; }
 }
 const field = (label, input, hint) => el("div", {class: "field"}, el("label", {}, label), input, hint ? el("small", {}, hint) : null);
 const btn = (text, fn, cls) => el("button", {type: "button", class: cls || "", onclick: fn}, text);
@@ -5523,8 +5544,15 @@ async function boot() {
   await load();
 }
 async function load() {
-  try { S.data = await api(gpath("")); } catch (e) { if (e.message !== "login") toast(e.message, true); return; }
-  render();
+  const gid = S.gid, fromCache = !S.saving && !!S.cache[gid];
+  if (fromCache) { S.data = S.cache[gid]; render(); }      // instant: show the last copy, refresh below
+  else if (!S.data) $app().replaceChildren(el("div", {class: "loading"}, el("span", {class: "spin"}), "Loading…"));
+  let d;
+  try { d = await api(gpath("")); } catch (e) { if (e.message !== "login") toast(e.message, true); return; }
+  S.cache[gid] = d;
+  if (gid !== S.gid) return;
+  S.data = d;
+  if (!(fromCache && S.focus && document.body.contains(S.focus))) render();   // don't wipe what you're typing
 }
 function render() {
   const gs = el("select", {onchange: (e) => { S.gid = e.target.value; load(); }});
@@ -5532,14 +5560,17 @@ function render() {
   gs.value = S.gid;
 const views = {welcome: () => greetTab("welcome"), goodbye: () => greetTab("goodbye"), level: () => greetTab("level"),
                  verify: verifyTab, autorole: autoroleTab, roles: rolesTab, rules: rulesTab,
-                 home: homeTab, rolesec: rolesecTab, moderation: moderationTab, staff: staffTab, shop: shopTab, whitelist: whitelistTab, commands: commandsTab, tuning: confTab, security: securityTab};
+                 home: homeTab, cmdlist: cmdlistTab, youtube: youtubeTab, rolesec: rolesecTab, moderation: moderationTab, staff: staffTab, shop: shopTab, whitelist: whitelistTab, commands: commandsTab, tuning: confTab, security: securityTab};
   const nav = el("div", {class: "nav"}, el("div", {class: "brand"}, el("span", {class: "dot"}), "Bot dashboard"), gs);
   for (const [g, items] of TABS) {
     nav.append(el("div", {class: "grp"}, g));
-    for (const [k, l] of items) nav.append(el("button", {type: "button", class: "tab" + (S.tab === k ? " on" : ""), onclick: () => { S.tab = k; render(); }}, l));
+    for (const [k, l] of items) nav.append(el("button", {type: "button", class: "tab" + (S.tab === k ? " on" : ""), onclick: () => { S.tab = k; history.replaceState(null, "", "#" + k); render(); window.scrollTo(0, 0); }}, l));
   }
   nav.append(el("button", {type: "button", class: "tab out", onclick: async () => { await api("/logout", {}); showLogin(); }}, "Log out"));
-  $app().replaceChildren(el("div", {class: "shell"}, nav, el("div", {class: "main"}, el("h1", {}, TITLE[S.tab]), el("div", {class: "card"}, views[S.tab]()))));
+  if (!views[S.tab]) S.tab = "home";
+  $app().replaceChildren(el("div", {class: "shell"}, nav, el("div", {class: "main"},
+    el("div", {class: "head"}, el("h1", {}, TITLE[S.tab]), el("span", {class: "pill"}, S.data.name)),
+    el("div", {class: "card"}, views[S.tab]()))));
 }
 
 /* ---------- welcome / goodbye ---------- */
@@ -5617,8 +5648,11 @@ function homeTab() {
   const go = (page) => () => { S.tab = page; render(); };
   const quick = [];
   if (!S.data.log_channel) quick.push(btn("Create a private #bot-logs channel", () => run(async () => { const r = await api(gpath("/settings"), {quick: "log_channel"}); await load(); return r; }), "green"));
-  const rows = cl.map((c) => el("div", {class: "sec"}, (c.ok ? "Done: " : "To do: ") + c.label + (c.ok ? "" : " - " + c.hint) + " ", btn(c.ok ? "Edit" : "Set up", go(c.page), c.ok ? "grey" : "green")));
+  const rows = cl.map((c) => el("div", {class: "sec"}, el("span", {class: "badge " + (c.ok ? "ok" : "todo")}, c.ok ? "Done" : "To do"),
+    el("span", {}, c.label, c.ok ? null : el("span", {class: "mono"}, " · " + c.hint)),
+    el("span", {style: "margin-left:auto"}, btn(c.ok ? "Edit" : "Set up", go(c.page), c.ok ? "grey" : "green"))));
   return el("div", {}, el("h3", {class: "first"}, "Setup progress " + done + "/" + cl.length),
+    el("div", {class: "bar"}, el("i", {style: "width:" + Math.round(100 * done / Math.max(cl.length, 1)) + "%"})),
     pp.length ? el("div", {class: "sec warn"}, "I'm missing these permissions: " + pp.join(", ") + ". Give my role these in Server Settings > Roles") : el("p", {class: "stat"}, el("span", {class: "dot"}), "I have every permission I need"),
     quick.length ? el("div", {class: "btns"}, quick) : null, el("div", {class: "list"}, rows));
 }
@@ -5763,6 +5797,37 @@ function rulesTab() {
     el("div", {class: "btns"}, btn("Add section", () => { if (sections.length < 25) { sections.push(["", ""]); draw(); } }, "grey"), btn("Send panel", send, "green")));
 }
 
+/* ---------- all commands ---------- */
+function cmdlistTab() {
+  const q = text("", {placeholder: "Search commands…"});
+  const rows = S.data.cmds.map((c) => ({c, row: el("div", {class: "cmd"},
+    el("code", {}, c.n), c.a.length ? el("span", {class: "mono"}, " also " + c.a.join(", ")) : null,
+    el("div", {class: "cdesc"}, c.d || "—"), el("span", {class: "tag"}, c.c))}));
+  const box = el("div", {class: "list"}, rows.map((x) => x.row));
+  const count = el("p", {class: "mono"}, rows.length + " commands");
+  q.addEventListener("input", () => {
+    const v = q.value.toLowerCase(); let n = 0;
+    rows.forEach((x) => { const on = (x.c.n + " " + x.c.a.join(" ") + " " + x.c.d + " " + x.c.c).toLowerCase().includes(v); x.row.style.display = on ? "" : "none"; n += on; });
+    count.textContent = n + " commands";
+  });
+  return el("div", {}, q, count, box);
+}
+
+/* ---------- YouTube alerts ---------- */
+function youtubeTab() {
+  const y = S.data.yt, ch = chSelect(y.channel), add = text("", {placeholder: "https://youtube.com/@channel"});
+  const list = y.feeds.length ? y.feeds.map((f) => el("div", {class: "sec"}, el("b", {}, f.name), el("span", {class: "mono"}, f.by ? " linked by " + f.by : " added from dashboard"),
+    el("span", {style: "margin-left:auto"}, btn("Remove", () => run(async () => { await api(gpath("/settings"), {yt: {remove: f.id}}); await load(); }, "Removed"), "red"))))
+    : [el("p", {class: "mono"}, "No channels linked yet.")];
+  return el("div", {}, el("p", {}, "New uploads from linked channels are posted automatically as a thumbnail card with a title button. No link text, and nobody gets pinged. Checked every 10 minutes."),
+    el("p", {}, "CCs link their own channel with ", el("code", {}, "/ytlink"), " (one each, ", el("code", {}, "/ytlink off"), " to unlink) and share single videos with ", el("code", {}, "/sent"), ". Pick the CC roles in Staff roles."),
+    field("Alert channel", ch, "Where new uploads are posted. None = alerts off"),
+    el("div", {class: "btns"}, btn("Save", () => run(async () => { await api(gpath("/settings"), {yt: {channel: ch.value || null}}); await load(); }), "green")),
+    el("h3", {}, "Linked channels (" + y.feeds.length + ")"), el("div", {}, list),
+    field("Add a channel", add, "Channel link or @handle"),
+    el("div", {class: "btns"}, btn("Add", () => run(async () => { const r = await api(gpath("/settings"), {yt: {add: add.value}}); await load(); return r; }), "grey")));
+}
+
 /* ---------- logs, filters, prefix ---------- */
 function securityTab() {
   const d = S.data, log = chSelect(d.log_channel), prefix = text(d.prefix, {maxlength: 5});
@@ -5777,6 +5842,7 @@ function securityTab() {
     el("div", {class: "btns"}, btn("Save", save, "green")));
 }
 
+window.addEventListener("hashchange", () => { const t = location.hash.slice(1); if (S.data && t && t !== S.tab) { S.tab = t; render(); } });
 boot();
 </script>
 </body>
@@ -5786,7 +5852,7 @@ boot();
 
 # ====================================================================
 # WEB DASHBOARD — open http://<server-ip>:<port> in a browser
-# Turned on by DASH_PASSWORD in your .env. Port: DASH_PORT (or the panel's SERVER_PORT, default 8080).
+# Turned on by DASH_PASSWORD in your .env. Port: DASH_PORT (or the panel's SERVER_PORT, default 12278).
 # ====================================================================
 import hmac
 import secrets
@@ -5878,9 +5944,11 @@ async def web_auth(request, handler):
 
 
 async def web_index(request):
-    return web.Response(text=DASH_HTML, content_type="text/html", headers={
+    resp = web.Response(text=DASH_HTML, content_type="text/html", headers={
         "Cache-Control": "no-store", "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
+    resp.enable_compression()
+    return resp
 
 
 async def web_login(request):
@@ -5914,6 +5982,12 @@ async def web_guilds(request):
 
 
 async def web_guild_data(request):
+    resp = await _web_guild_data(request)
+    resp.enable_compression()
+    return resp
+
+
+async def _web_guild_data(request):
     g = web_guild(request)
     gc = gcfg(g.id)
 
@@ -5944,7 +6018,30 @@ async def web_guild_data(request):
         "prefix": gc["prefix"], "filters": gc["filters"], "raid": raid_until.get(g.id, 0) > time.time(),
         "verify": {"role": _sid(gc["verify_role"]), "channel": _sid(gc.get("verify_channel")),
                    "msg": gc.get("verify_msg") or "", "unverified": _sid(gc.get("unverified_role"))},
+        "yt": {"channel": _sid(yt_cfg(g.id)["channel"]),
+               "feeds": [{"id": c, "name": f.get("name") or c,
+                          "by": (m.display_name if (m := g.get_member(f["by"])) else "left the server") if f.get("by") else None}
+                         for c, f in yt_cfg(g.id)["feeds"].items()]},
+        "cmds": command_list(gc["prefix"]),
     })
+
+
+def command_list(prefix):
+    """Every prefix + slash command for the dashboard's All commands page."""
+    out, seen = [], set()
+    for c in sorted(bot.walk_commands(), key=lambda c: c.qualified_name):
+        if c.hidden:
+            continue
+        hyb = isinstance(c, (commands.HybridCommand, commands.HybridGroup)) and bot.tree.get_command(c.qualified_name)
+        if hyb:
+            seen.add(c.qualified_name)
+        out.append({"n": (f"/{c.qualified_name} · " if hyb else "") + prefix + c.qualified_name,
+                    "a": [prefix + a for a in c.aliases], "d": c.help or c.description or c.brief or "",
+                    "c": c.extras.get("cat", "other") if hasattr(c, "extras") else "other"})
+    for c in sorted(bot.tree.walk_commands(), key=lambda c: c.qualified_name):
+        if c.qualified_name not in seen and not isinstance(c, app_commands.Group):
+            out.append({"n": "/" + c.qualified_name, "a": [], "d": c.description or "", "c": "slash"})
+    return out
 
 
 async def web_settings(request):
@@ -6066,6 +6163,20 @@ async def web_settings(request):
             if k in rs:
                 gc[f"role_sec_{k}"] = bool(rs[k])
     note = ""
+    ytb = body.get("yt")
+    if isinstance(ytb, dict):
+        y = yt_cfg(g.id)
+        if "channel" in ytb:
+            ch = web_channel(g, ytb["channel"])
+            y["channel"] = ch.id if ch else None
+        if ytb.get("remove"):
+            y["feeds"].pop(str(ytb["remove"]), None)
+        if ytb.get("add"):
+            res = await yt_resolve(str(ytb["add"])[:200])
+            if not res:
+                raise WebError("I couldn't find that YouTube channel. Paste the channel link or @handle.")
+            y["feeds"][res[0]] = {"by": None, "name": res[1], "last": res[2]}
+            note = f"Linked {res[1]}."
     quick = body.get("quick")
     if quick == "execute_role":
         note = f"Created/selected the grey role \"{(await quick_execute_role(g)).name}\"."
@@ -6160,7 +6271,7 @@ async def start_web():
         return
     host = os.getenv("DASH_HOST", "0.0.0.0")
     try:
-        port = int(os.getenv("DASH_PORT") or os.getenv("PORT") or os.getenv("SERVER_PORT") or 8080)
+        port = int(os.getenv("DASH_PORT") or os.getenv("PORT") or os.getenv("SERVER_PORT") or 12278)
     except ValueError:
         print("Web dashboard is OFF — DASH_PORT must be a number.")
         return
@@ -6186,6 +6297,7 @@ async def start_web():
 @bot.event
 async def setup_hook():
     bot._flush_task = asyncio.create_task(flush_loop())
+    bot._yt_task = asyncio.create_task(yt_loop())
     for data in cfg.values():
         for mid, p in data.get("panels", {}).items():
             bot.add_view(RolePanelView(p["roles"], p.get("style", "dropdown"), p.get("mode", "multi")),
@@ -7059,13 +7171,29 @@ async def announce(i: discord.Interaction, message: str, channel: Optional[disco
 YT_ID = re.compile(r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([\w-]{11})")
 
 
+def yt_card(vid, title, author, footer, icon=None):
+    """Thumbnail + a title button that opens YouTube. No link text anywhere, never pings."""
+    e = discord.Embed(color=0xFF0000)
+    e.set_image(url=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+    if author:
+        e.set_author(name=author[:256])
+    e.set_footer(text=footer[:2048], icon_url=icon)
+    v = discord.ui.View()
+    v.add_item(discord.ui.Button(label=f"▶ {title or 'Watch on YouTube'}"[:80], url=f"https://www.youtube.com/watch?v={vid}"))
+    return e, v
+
+
+def is_cc(guild, member):
+    return bool(member and ({r.id for r in member.roles} & set(gcfg(guild.id)["cc_roles"])
+                            or staff_level(guild, member) in ("owner", "admin")))
+
+
 @bot.tree.command(name="sent", description="Share your YouTube video (CC role only)")
 @app_commands.describe(link="Your YouTube video link")
 async def sent_video(i: discord.Interaction, link: str):
     if not i.guild:
         return await i.response.send_message("Use this in a server.", ephemeral=True)
-    mine = {r.id for r in i.user.roles}
-    if not (mine & set(gcfg(i.guild.id)["cc_roles"]) or staff_level(i.guild, i.user) in ("owner", "admin")):
+    if not is_cc(i.guild, i.user):
         return await i.response.send_message("Only CC roles can use this. Ask an admin to set them in /dashboard → Staff roles.",
                                              ephemeral=True)
     m = YT_ID.search(link)
@@ -7085,18 +7213,144 @@ async def sent_video(i: discord.Interaction, link: str):
                     return await i.followup.send("I can't find that video (private or deleted?).", ephemeral=True)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         pass
-    e = discord.Embed(color=0xFF0000)
-    e.set_image(url=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
-    if author:
-        e.set_author(name=author[:256])
-    e.set_footer(text=f"Shared by {i.user.display_name}", icon_url=i.user.display_avatar.url)
-    v = discord.ui.View()
-    v.add_item(discord.ui.Button(label=f"▶ {title or 'Watch on YouTube'}"[:80], url=url))   # title under the thumbnail, opens YouTube
+    e, v = yt_card(vid, title, author, f"Shared by {i.user.display_name}", i.user.display_avatar.url)
     try:
         await i.channel.send(embed=e, view=v)
     except discord.HTTPException:
         return await i.followup.send("I can't send messages here.", ephemeral=True)
     await i.followup.send("Sent ✅", ephemeral=True)
+
+
+# ---------- YouTube auto-alerts: new uploads from linked channels are posted as the same card ----------
+# Uses YouTube's free public feed (no API key). Checked every YT_EVERY seconds.
+YT_EVERY = 600
+YT_HDR = {"User-Agent": "Mozilla/5.0", "Cookie": "SOCS=CAI; CONSENT=YES+1"}   # skips the EU cookie page
+_ATOM, _YTNS = "{http://www.w3.org/2005/Atom}", "{http://www.youtube.com/xml/schemas/2015}"
+
+
+def yt_cfg(gid):
+    return gcfg(gid).setdefault("yt", {"channel": None, "feeds": {}})
+
+
+async def yt_feed(cid):
+    """-> (channel name, [(video id, title), ...] newest first) or None."""
+    import xml.etree.ElementTree as ET
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), headers=YT_HDR) as s:
+        async with s.get("https://www.youtube.com/feeds/videos.xml", params={"channel_id": cid}) as r:
+            if r.status != 200:
+                return None
+            root = ET.fromstring(await r.read())
+    name = root.findtext(f"{_ATOM}author/{_ATOM}name") or root.findtext(f"{_ATOM}title") or cid
+    return name, [(x.findtext(f"{_YTNS}videoId"), x.findtext(f"{_ATOM}title")) for x in root.iter(f"{_ATOM}entry")]
+
+
+async def yt_resolve(link):
+    """YouTube channel link / @handle / UC id -> (channel id, name, newest video id) or None."""
+    link = (link or "").strip()
+    m = re.search(r"\b(UC[\w-]{22})\b", link)
+    cid = m.group(1) if m else None
+    if not cid:
+        m = re.search(r"youtube\.com/(@[\w.\-]+|c/[\w.\-]+|user/[\w.\-]+)", link) or re.fullmatch(r"(@[\w.\-]+)", link)
+        if not m:
+            return None
+        try:   # page URL is built by us, so only youtube.com is ever fetched
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), headers=YT_HDR) as s:
+                async with s.get(f"https://www.youtube.com/{m.group(1)}") as r:
+                    page = await r.text() if r.status == 200 else ""
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        m = (re.search(r'rel="canonical" href="https://www\.youtube\.com/channel/(UC[\w-]{22})"', page)
+             or re.search(r'"(?:externalId|channelId)":"(UC[\w-]{22})"', page))
+        if not m:
+            return None
+        cid = m.group(1)
+    try:
+        f = await yt_feed(cid)
+    except Exception:
+        return None
+    return (cid, f[0], f[1][0][0] if f[1] else None) if f else None
+
+
+async def yt_check_guild(g):
+    y = yt_cfg(g.id)
+    ch = g.get_channel(y["channel"] or 0)
+    if not ch:
+        return
+    for cid, f in list(y["feeds"].items()):
+        try:
+            res = await yt_feed(cid)
+        except Exception:
+            res = None
+        if not res or not res[1]:
+            continue
+        name, vids = res
+        ids = [v for v, _ in vids]
+        last = f.get("last")
+        new = vids[:ids.index(last)] if last in ids else vids[:1]
+        f["last"], f["name"] = ids[0], name
+        save_cfg()
+        if last is None or not new:
+            continue                    # first check only remembers the newest video
+        if f.get("by") and not is_cc(g, g.get_member(f["by"])):
+            continue                    # owner lost the CC role: stay quiet
+        for vid, title in reversed(new[:3]):
+            e, v = yt_card(vid, title, name, "📺 New upload")
+            try:
+                await ch.send(embed=e, view=v, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                return
+        await asyncio.sleep(1)
+
+
+async def yt_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        for g in list(bot.guilds):
+            try:
+                await yt_check_guild(g)
+            except Exception:
+                traceback.print_exc()
+        await asyncio.sleep(YT_EVERY)
+
+
+@bot.tree.command(name="ytlink", description="Link your YouTube channel: new uploads get posted automatically (CC only)")
+@app_commands.describe(channel="Your channel link or @handle. Type off to unlink")
+async def ytlink(i: discord.Interaction, channel: str):
+    if not i.guild or not is_cc(i.guild, i.user):
+        return await i.response.send_message("Only CC roles can use this.", ephemeral=True)
+    y = yt_cfg(i.guild.id)
+    mine = [c for c, f in y["feeds"].items() if f.get("by") == i.user.id]
+    if channel.strip().lower() == "off":
+        for c in mine:
+            del y["feeds"][c]
+        save_cfg()
+        return await i.response.send_message("Unlinked. Your uploads won't be posted anymore.", ephemeral=True)
+    await i.response.defer(ephemeral=True)
+    res = await yt_resolve(channel)
+    if not res:
+        return await i.followup.send("I couldn't find that YouTube channel. Send the channel link or @handle.", ephemeral=True)
+    cid, name, newest = res
+    for c in mine:                      # one channel per CC: the new one replaces the old
+        y["feeds"].pop(c, None)
+    y["feeds"][cid] = {"by": i.user.id, "name": name, "last": newest}
+    save_cfg()
+    where = f"<#{y['channel']}>" if y["channel"] else "the alert channel (an admin still has to pick it in /dashboard → YouTube alerts)"
+    await i.followup.send(f"Linked **{name}** ✅ New uploads will be posted in {where}.", ephemeral=True)
+
+
+# ---------- /nuke — bot owner only: ping someone up to 10 times ----------
+@bot.tree.command(name="nuke", description="Ping someone up to 10 times (bot owner only)")
+@app_commands.describe(user="Who to ping", times="How many pings (1-10)")
+async def nuke_ping(i: discord.Interaction, user: discord.Member, times: app_commands.Range[int, 1, 10] = 10):
+    if i.user.id not in owner_ids():
+        return await i.response.send_message("Only the bot owner can use this.", ephemeral=True)
+    await i.response.send_message(f"💣 Pinging {user.display_name} {times}×", ephemeral=True)
+    for _ in range(times):
+        try:
+            await i.channel.send(user.mention, allowed_mentions=discord.AllowedMentions(users=[user]))
+        except discord.HTTPException:
+            break
+        await asyncio.sleep(0.7)
 
 
 # ---------- .sent — every staff command and who can use it ----------
@@ -7237,7 +7491,7 @@ for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
 for _c in list(bot.tree.get_commands()):
-    if _c.name not in ("dashboard", "help", "announce"):    # anti-nuke / anti-raid / setup live in the dashboard only
+    if _c.name not in ("dashboard", "help", "announce", "sent", "ytlink", "nuke"):    # anti-nuke / anti-raid / setup live in the dashboard only
         bot.tree.remove_command(_c.name)
 
 
