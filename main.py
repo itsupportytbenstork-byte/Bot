@@ -228,7 +228,7 @@ DEFAULT_GCFG = {
     "filters": {"spam": False, "link": False, "mention": False},
     "economy": {}, "shop": {}, "ntc": {},
     "level_channel": None, "level_msg": "🎉 {mention} just reached **level {level}**!",
-    "execute_role": None, "msg_days": {}, "mod_roles": [], "admin_roles": [], "strikes": {},
+    "execute_role": None, "msg_days": {}, "mod_roles": [], "admin_roles": [], "cc_roles": [], "strikes": {},
     "role_sec": "normal", "role_sec_roles": [], "role_sec_warn": True, "role_sec_revert": True,
     "role_sec_reason": "Trying to add or remove role from !user",
     "sec_level": "low", "sec_strip": 3, "sec_stripped": {}, "cmd_perms": {},
@@ -4619,6 +4619,8 @@ class DashView(discord.ui.View):
                         value=_clip(" ".join(f"<@&{r}>" for r in gc["mod_roles"]) or "none", 1000))
             e.add_field(name="👑 Admin roles", inline=False,
                         value=_clip(" ".join(f"<@&{r}>" for r in gc["admin_roles"]) or "none", 1000))
+            e.add_field(name="🎥 CC roles (can use /sent)", inline=False,
+                        value=_clip(" ".join(f"<@&{r}>" for r in gc["cc_roles"]) or "none", 1000))
 
         elif p == "commands":
             e.title = "🚫 Command blocks"
@@ -5010,6 +5012,8 @@ class DashView(discord.ui.View):
         self.add_item(DashRole("Pick the ADMIN roles...", maker("admin_roles"), row=2, max_values=10))
         self.add_item(clearer("mod_roles", "Clear mod roles", 3))
         self.add_item(clearer("admin_roles", "Clear admin roles", 3))
+        self.add_item(clearer("cc_roles", "Clear CC roles", 3))
+        self.add_item(DashRole("Pick the CC (content creator) roles...", maker("cc_roles"), row=4, max_values=10))
 
     # ---------- anti-nuke whitelist ----------
     def _whitelist_controls(self):
@@ -5666,13 +5670,14 @@ function staffTab() {
     const box = el("div", {}, q, el("div", {class: "pick"}, rows.map((x) => x.c)));
     box.rows = rows; return box;
   };
-  const mod = pick(S.data.staff.mod), adm = pick(S.data.staff.admin);
+  const mod = pick(S.data.staff.mod), adm = pick(S.data.staff.admin), cc = pick(S.data.staff.cc || []);
   const vals = (b) => b.rows.filter((x) => x.c.input.checked).map((x) => x.id);
   return el("div", {}, el("p", {}, "Mods can use the moderation commands with limits: timeout 1 week at most, 2 warns per day, can't remove warnings, no strikes. Admins have full power. The server owner and the bot owner always do."),
     field("Mod roles", mod, "Tick every role that counts as mod. Nothing ticked = none"),
     field("Admin roles", adm, "Admins can also use .strike, .uns and .unw"),
+    field("CC roles", cc, "Content creators: can use /sent to share their YouTube videos"),
     el("div", {class: "btns"}, btn("Save", () => run(async () => {
-      await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm)}}); await load();
+      await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm), cc: vals(cc)}}); await load();
     }), "green")));
 }
 function whitelistTab() {
@@ -5926,7 +5931,8 @@ async def web_guild_data(request):
         "conf": {x: conf_get(x) for x in CONF_LABELS},
         "conf_fields": [{"id": x, "label": CONF_LABELS[x], "group": t} for t, ids in CONF_MODAL_GROUPS for x in ids],
         "shop": gc["shop"],
-        "staff": {"mod": [str(r) for r in gc["mod_roles"]], "admin": [str(r) for r in gc["admin_roles"]]},
+        "staff": {"mod": [str(r) for r in gc["mod_roles"]], "admin": [str(r) for r in gc["admin_roles"]],
+                  "cc": [str(r) for r in gc["cc_roles"]]},
         "whitelist": [{"id": str(u), "name": (g.get_role(u).name if g.get_role(u) else f"Role {u}")}
                       for u in gc["whitelist_roles"]],
         "ntc": {c: cs for c, cs in gc["ntc"].items() if cs}, "categories": CAT_LABELS,
@@ -5987,7 +5993,7 @@ async def web_settings(request):
             gc["shop"][name] = {"price": price, "role": r.id if r else None}
     stb = body.get("staff")
     if isinstance(stb, dict):
-        for key, field_ in (("mod", "mod_roles"), ("admin", "admin_roles")):
+        for key, field_ in (("mod", "mod_roles"), ("admin", "admin_roles"), ("cc", "cc_roles")):
             if key in stb:
                 ids = []
                 for x in stb[key] or []:
@@ -7047,6 +7053,50 @@ async def announce(i: discord.Interaction, message: str, channel: Optional[disco
     except discord.HTTPException:
         return await i.response.send_message(f"I can't send messages in {channel.mention}.", ephemeral=True)
     await i.response.send_message(f"Sent in {channel.mention}.", ephemeral=True)
+
+
+# ---------- /sent — CC roles share a YouTube video (thumbnail + title button, no raw link) ----------
+YT_ID = re.compile(r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([\w-]{11})")
+
+
+@bot.tree.command(name="sent", description="Share your YouTube video (CC role only)")
+@app_commands.describe(link="Your YouTube video link")
+async def sent_video(i: discord.Interaction, link: str):
+    if not i.guild:
+        return await i.response.send_message("Use this in a server.", ephemeral=True)
+    mine = {r.id for r in i.user.roles}
+    if not (mine & set(gcfg(i.guild.id)["cc_roles"]) or staff_level(i.guild, i.user) in ("owner", "admin")):
+        return await i.response.send_message("Only CC roles can use this. Ask an admin to set them in /dashboard → Staff roles.",
+                                             ephemeral=True)
+    m = YT_ID.search(link)
+    if not m:
+        return await i.response.send_message("That's not a YouTube video link.", ephemeral=True)
+    vid = m.group(1)
+    url = f"https://www.youtube.com/watch?v={vid}"
+    await i.response.defer(ephemeral=True)
+    title, author = None, None
+    try:   # oEmbed: free, no API key
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+            async with s.get("https://www.youtube.com/oembed", params={"url": url, "format": "json"}) as r:
+                if r.status == 200:
+                    d = await r.json()
+                    title, author = d.get("title"), d.get("author_name")
+                elif r.status in (400, 404):
+                    return await i.followup.send("I can't find that video (private or deleted?).", ephemeral=True)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        pass
+    e = discord.Embed(color=0xFF0000)
+    e.set_image(url=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+    if author:
+        e.set_author(name=author[:256])
+    e.set_footer(text=f"Shared by {i.user.display_name}", icon_url=i.user.display_avatar.url)
+    v = discord.ui.View()
+    v.add_item(discord.ui.Button(label=f"▶ {title or 'Watch on YouTube'}"[:80], url=url))   # title under the thumbnail, opens YouTube
+    try:
+        await i.channel.send(embed=e, view=v)
+    except discord.HTTPException:
+        return await i.followup.send("I can't send messages here.", ephemeral=True)
+    await i.followup.send("Sent ✅", ephemeral=True)
 
 
 # ---------- .sent — every staff command and who can use it ----------
