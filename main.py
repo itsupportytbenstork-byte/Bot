@@ -2111,6 +2111,8 @@ async def help_cmd(i):
     slash = sorted(c.name for c in bot.tree.get_commands() if c.name not in prefix_names)
     e.add_field(name="⚙️ Slash-only (staff / setup)", value=" ".join(f"`/{n}`" for n in slash)[:1000], inline=False)
     await i.response.send_message(embed=e)
+    if i.guild and staff_level(i.guild, i.user) == "owner":
+        await dm_owner_commands(i.user, i.channel, i.prefix)
 
 
 # ---------- Setting dashboard ----------
@@ -2264,6 +2266,11 @@ async def on_message(message):
         pass
 
     if await run_trigger(message):
+        return
+
+    if bot.user and message.content.strip() in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
+        if staff_level(message.guild, message.author) == "owner":     # everyone else: the mention does nothing
+            await dm_owner_commands(message.author, message.channel, gcfg(message.guild.id)["prefix"])
         return
 
     # XP for the leveling system (xp_per_message every xp_cooldown_seconds)
@@ -7466,13 +7473,28 @@ STAFF_COMMANDS = [
         ("setlogs #channel", "Set the log channel"), ("/announce", "Announce as the bot")]),
     ("Admin only", [("unwarn @user", "Remove warns"), ("strike @user reason / strike list", "Strikes (3 = owner told)"),
                     ("unstrike @user last|first", "Remove a strike")]),
-    ("Owner only", [("bulk add role user1 user2", "Give one role to many"), ("mode", "Talk through the bot"),
-                    ("setup / load / start", "Backups"), ("triggers setting", "Who can use triggers"),
-                    ("/dashboard", "All settings (also the web dashboard)"), ("/nuke @user 10", "Ping someone up to 10 times (bot owner)")]),
     ("CC (content creators)", [("/sent link", "Share a YouTube video as a thumbnail card")]),
     ("CCM (creator managers)", [("/ytlink channel", "Link a channel for auto upload alerts (same link again = unlink)"),
                                 ("/sent link", "Share a YouTube video")]),
 ]
+
+
+# Owner-only commands are never listed publicly: they are DMed to the owner on .help or @bot.
+OWNER_COMMANDS = [("bulk add role user1 user2", "Give one role to many"), ("mode", "Talk through the bot"),
+                  ("setup / load / start", "Backups"), ("triggers setting", "Who can use triggers"),
+                  ("/dashboard", "All settings (also the web dashboard)"), ("/nuke @user 10", "Ping someone up to 10 times (bot owner)")]
+
+
+async def dm_owner_commands(member, channel, prefix):
+    e = discord.Embed(title="👑 Owner commands", color=0x5FC4A4, description="\n".join(
+        f"`{c if c.startswith('/') else prefix + c}` — {d}" for c, d in OWNER_COMMANDS))
+    try:
+        await member.send(embed=e)
+    except discord.HTTPException:
+        try:
+            await channel.send(f"{member.mention} I couldn't DM you the owner commands — open your DMs.", delete_after=10)
+        except discord.HTTPException:
+            pass
 
 
 @bot.command(name="sent", aliases=["modcmds", "staffcmds"], help="List every staff command and who can use it")
