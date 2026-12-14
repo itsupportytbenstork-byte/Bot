@@ -385,12 +385,32 @@ async def on_command_error(ctx, error):
         msg = "You can't use that here."
     else:
         traceback.print_exception(type(error), error, error.__traceback__)
-        msg = "Something went wrong running that command."
+        msg = f"Something went wrong running that command: `{type(error).__name__}: {str(error)[:150]}`"
+        if ctx.guild:
+            await log(ctx.guild, "⚠️ Command error", f"`{ctx.message.content[:200]}` by {ctx.author.mention}\n"
+                                                    f"`{type(error).__name__}: {str(error)[:500]}`", discord.Color.orange())
     try:
         if ctx.interaction:
             await ctx.send(msg, ephemeral=True)
         else:
             await ctx.send(msg, delete_after=15)
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.error
+async def on_app_command_error(i: discord.Interaction, error):
+    """Slash commands: always answer, so Discord never just shows 'The application did not respond'."""
+    if isinstance(error, app_commands.CommandInvokeError):
+        error = error.original
+    traceback.print_exception(type(error), error, error.__traceback__)
+    msg = ("You don't have permission to use that." if isinstance(error, app_commands.CheckFailure)
+           else f"Something went wrong: `{type(error).__name__}: {str(error)[:150]}`")
+    try:
+        if i.response.is_done():
+            await i.followup.send(msg, ephemeral=True)
+        else:
+            await i.response.send_message(msg, ephemeral=True)
     except discord.HTTPException:
         pass
 
@@ -646,7 +666,8 @@ def can_use_command(guild, member, cmd):
         root = root.parent
     mine = {r.id for r in member.roles}
     allow = None
-    for key in (f"cmd:{root.name}", f"cat:{root.extras.get('cat')}"):      # command rule beats category rule
+    old = {v: k for k, v in RENAMED.items()}.get(root.name)
+    for key in (f"cmd:{root.name}", f"cmd:{old}", f"cat:{root.extras.get('cat')}"):      # command rule beats category rule
         rule = rules.get(key)
         if not rule:
             continue
@@ -1642,7 +1663,7 @@ async def _do_timeout(i, member, duration, reason):
     if minutes is None:
         return await i.response.send_message(
             "Time looks wrong. Use minutes or hours, e.g. `30`, `30m`, `2h`, `1d` (max 28 days).\n"
-            f"Example: `{i.prefix}to @user 2h spamming`", ephemeral=True)
+            f"Example: `{i.prefix}timeout @user 2h spamming`", ephemeral=True)
     if not can_act(i, member):
         return await i.response.send_message(DENY, ephemeral=True)
     if staff_level(i.guild, i.user) == "mod" and minutes > MOD_MAX_TIMEOUT_MIN:
@@ -1838,7 +1859,7 @@ async def wlist(i: discord.Interaction, member: discord.Member):
 @pcmd("unw", "moderation", aliases=["unwarn", "cwarn", "cw", "clearwarns"])
 @commands.has_permissions(moderate_members=True)
 async def cwarn(i: discord.Interaction, member: discord.Member, number: Optional[int] = None):
-    """Remove a member's warnings (admins only): .unw @user [number]"""
+    """Remove a member's warnings (admins only): .unwarn @user [number]"""
     if staff_level(i.guild, i.user) == "mod":
         return await i.response.send_message("Only admins can remove warnings.", ephemeral=True)
     w = warns(i.guild.id).get(str(member.id), [])
@@ -2065,7 +2086,7 @@ CAT_LABELS = {"moderation": "🛡️ Moderation", "economy": "💰 Economy",
 async def help_cmd(i):
     """Show every command"""
     e = discord.Embed(title="📖 Commands", color=discord.Color.blurple(),
-                      description=f"Use the prefix, e.g. `{i.prefix}to @user 10m`. Settings, staff roles, anti-nuke and anti-raid: `/dashboard`. "
+                      description=f"Use the prefix, e.g. `{i.prefix}timeout @user 10m`. Settings, staff roles, anti-nuke and anti-raid: `/dashboard`. "
                                   f"You only see the commands your role can use."
                                   f"Shortcuts are shown after the `/` — e.g. `{i.prefix}blackjack/bj`.")
     for key, label in CAT_LABELS.items():
@@ -2943,7 +2964,7 @@ async def _role_change(ctx, member, role_name, add):
 
 
 @bot.group(name="r", aliases=["role"], invoke_without_command=True, extras={"cat": "moderation"},
-           help="Add/remove roles by NAME: .r a @user role name")
+           help="Add/remove roles by NAME: .role add @user role name")
 async def role_group(ctx):
     await ctx.send(f"Usage: `{ctx.clean_prefix}r a @user role name` (add) or "
                    f"`{ctx.clean_prefix}r r @user role name` (remove)", delete_after=15)
@@ -4613,7 +4634,7 @@ class DashView(discord.ui.View):
             e.description = ("Pick which roles are **Mods** and which are **Admins**.\n"
                              "**Mods** can use the moderation commands with limits: timeout 1 week at most, "
                              f"{MOD_WARNS_PER_DAY} warns per day, can't remove warnings, no strikes.\n"
-                             "**Admins** have full power, including `.strike`, `.uns` and `.unw`. "
+                             "**Admins** have full power, including `.strike`, `.unstrike` and `.unwarn`. "
                              "The server owner and the bot owner always have full power.")
             e.add_field(name="👮 Mod roles", inline=False,
                         value=_clip(" ".join(f"<@&{r}>" for r in gc["mod_roles"]) or "none", 1000))
@@ -5708,7 +5729,7 @@ function staffTab() {
   const vals = (b) => b.rows.filter((x) => x.c.input.checked).map((x) => x.id);
   return el("div", {}, el("p", {}, "Mods can use the moderation commands with limits: timeout 1 week at most, 2 warns per day, can't remove warnings, no strikes. Admins have full power. The server owner and the bot owner always do."),
     field("Mod roles", mod, "Tick every role that counts as mod. Nothing ticked = none"),
-    field("Admin roles", adm, "Admins can also use .strike, .uns and .unw"),
+    field("Admin roles", adm, "Admins can also use .strike, .unstrike and .unwarn"),
     field("CC roles", cc, "Content creators: can use /sent to share their YouTube videos"),
     el("div", {class: "btns"}, btn("Save", () => run(async () => {
       await api(gpath("/settings"), {staff: {mod: vals(mod), admin: vals(adm), cc: vals(cc)}}); await load();
@@ -6705,7 +6726,7 @@ async def backup_start(ctx):
 
 
 # ====================================================================
-# TRIGGERS (.c tri  .tri setting  .tri status) — a message that is exactly ;-;name  ?name  or $name
+# TRIGGERS (.create trigger  .triggers setting  .triggers status) — a message that is exactly ;-;name  ?name  or $name
 # ====================================================================
 TRIGGER_SYMBOLS = (";-;", "?", "$")
 MAX_TRIGGERS = 25
@@ -6720,7 +6741,7 @@ def tg(gid):
 
 
 def can_use_triggers(guild, member):
-    """Only the bot owner, unless .tri setting allowed more roles / people."""
+    """Only the bot owner, unless .triggers setting allowed more roles / people."""
     if member.id in owner_ids():
         return True
     g = tg(guild.id)
@@ -6728,11 +6749,6 @@ def can_use_triggers(guild, member):
 
 
 trigger_user = _check(can_use_triggers)
-
-
-def _short(text, n=60):
-    text = text.replace("\n", " ")
-    return text if len(text) <= n else text[:n - 3] + "..."
 
 
 async def run_trigger(message):
@@ -6751,14 +6767,14 @@ async def run_trigger(message):
     return True
 
 
-@bot.group(name="c", invoke_without_command=True, extras={"cat": "triggers"}, help="Create things: .c tri  •  .c r")
+@bot.group(name="c", invoke_without_command=True, extras={"cat": "triggers"}, help="Create things: .create trigger  •  .create role")
 async def c_group(ctx):
     await ctx.send(f"`{ctx.clean_prefix}c tri $name reply text` — create a trigger\n"
                    f"`{ctx.clean_prefix}c r role name color` — create a role, e.g. `{ctx.clean_prefix}c r kalo white`",
                    delete_after=20)
 
 
-@c_group.command(name="tri", aliases=["trigger"], help="Create a trigger: .c tri $name reply text")
+@c_group.command(name="tri", aliases=["trigger"], help="Create a trigger: .create trigger $name reply text")
 @trigger_user
 async def c_tri(ctx, trigger: str, *, response: str):
     key = trigger.strip().lower()
@@ -6767,7 +6783,7 @@ async def c_tri(ctx, trigger: str, *, response: str):
                               f"e.g. `{ctx.clean_prefix}c tri $hi Hello {{mention}}!`")
     items = tg(ctx.guild.id)["items"]
     if key not in items and len(items) >= MAX_TRIGGERS:
-        return await ctx.send(f"You can have at most {MAX_TRIGGERS} triggers. Remove one with `.tri status`.")
+        return await ctx.send(f"You can have at most {MAX_TRIGGERS} triggers. Remove one with `.triggers status`.")
     existed = key in items
     items[key] = {"response": response[:1500], "by": ctx.author.id, "created": int(time.time())}
     mark_dirty()
@@ -6775,14 +6791,14 @@ async def c_tri(ctx, trigger: str, *, response: str):
 
 
 @bot.group(name="tri", invoke_without_command=True, extras={"cat": "triggers"},
-           help="Triggers: .tri setting / .tri status")
+           help="Triggers: .triggers setting / .triggers status")
 @trigger_user
 async def tri_group(ctx):
     await ctx.send(f"`{ctx.clean_prefix}tri status` — list / remove triggers\n"
                    f"`{ctx.clean_prefix}tri setting` — who can use triggers", delete_after=20)
 
 
-@tri_group.command(name="setting", aliases=["settings"], help="Who can use triggers: .tri setting add/remove @role @user")
+@tri_group.command(name="setting", aliases=["settings"], help="Who can use triggers: .triggers setting add/remove @role @user")
 @backup_only
 async def tri_setting(ctx, action: str = "list", *targets: Union[discord.Role, discord.Member]):
     g = tg(ctx.guild.id)
@@ -6836,7 +6852,7 @@ class TriStatusView(discord.ui.View):
 
     async def interaction_check(self, i: discord.Interaction):
         if i.user.id != self.ctx.author.id:
-            await i.response.send_message("Run `.tri status` yourself to use this.", ephemeral=True)
+            await i.response.send_message("Run `.triggers status` yourself to use this.", ephemeral=True)
             return False
         return True
 
@@ -6856,7 +6872,7 @@ async def tri_status(ctx):
 
 
 # ====================================================================
-# STRIKES (.strike  .strike list  .uns) — admins only
+# STRIKES (.strike  .strike list  .unstrike) — admins only
 # ====================================================================
 STRIKE_MAX = 3
 admin_only = _check(lambda g, m: staff_level(g, m) in ("owner", "admin"))
@@ -6919,12 +6935,12 @@ async def strike_list(ctx):
 
 
 @bot.command(name="uns", aliases=["unstrike"], extras={"cat": "moderation"},
-             help="Remove a strike: .uns @user last  or  .uns @user first")
+             help="Remove a strike: .unstrike @user last  or  .unstrike @user first")
 @admin_only
 async def uns_cmd(ctx, user: discord.User, which: str = "last"):
     w = which.lower()[:1]
     if w not in ("l", "f"):
-        return await ctx.send(f"Use `{ctx.clean_prefix}uns @user last` or `{ctx.clean_prefix}uns @user first`.")
+        return await ctx.send(f"Use `{ctx.clean_prefix}unstrike @user last` or `{ctx.clean_prefix}unstrike @user first`.")
     lst = strikes(ctx.guild.id).get(str(user.id), [])
     if not lst:
         return await ctx.send(f"**{user}** has no strikes.")
@@ -6938,7 +6954,7 @@ async def uns_cmd(ctx, user: discord.User, which: str = "last"):
 
 
 # ====================================================================
-# .move @old > @new   and   .b a @role @user @user ...
+# .move @old > @new   and   .bulk add @role @user @user ...
 # ====================================================================
 owner_only = _check(lambda g, m: m.id in owner_ids())
 _MOVE_RE = re.compile(r"\s*(<@&\d+>|[^<>]+?)\s*>\s*(<@&\d+>|[^<>]+?)\s*")
@@ -6993,7 +7009,7 @@ async def move_cmd(ctx, *, spec: str):
 
 
 @bot.group(name="b", invoke_without_command=True, extras={"cat": "moderation"},
-           help="Bulk role tools (bot owner only): .b a @role @user @user")
+           help="Bulk role tools (bot owner only): .bulk add @role @user @user")
 @owner_only
 async def b_group(ctx):
     await ctx.send(f"Usage: `{ctx.clean_prefix}b a @role @user @user ...`", delete_after=15)
@@ -7019,7 +7035,7 @@ def _find_member(guild, idx, token):
 
 
 @b_group.command(name="a", aliases=["add"],
-                 help="Give one role to many people, no pings needed: .b a role name user1 user2 user3")
+                 help="Give one role to many people, no pings needed: .bulk add role name user1 user2 user3")
 @owner_only
 async def b_add(ctx, *, text: str):
     words = [w.strip('"') for w in re.findall(r'"[^"]*"|\S+', text)]  # "two words" = one name
@@ -7063,7 +7079,7 @@ async def b_add(ctx, *, text: str):
 
 
 # ====================================================================
-# MORE STAFF COMMANDS: .c r  .mode  /announce  .sent  .note  .vm ...
+# MORE STAFF COMMANDS: .create role  .mode  /announce  .sent  .note  .vmute ...
 # ====================================================================
 COLOR_NAMES = {"white": 0xFFFFFF, "black": 0x010101, "red": 0xE74C3C, "green": 0x2ECC71, "blue": 0x3498DB,
                "yellow": 0xF1C40F, "orange": 0xE67E22, "purple": 0x9B59B6, "pink": 0xFF6FB5, "grey": 0x95A5A6,
@@ -7072,7 +7088,7 @@ COLOR_NAMES = {"white": 0xFFFFFF, "black": 0x010101, "red": 0xE74C3C, "green": 0
 # shortcut: Discord treats colour 0 as "no colour", so black is stored as #010101
 
 
-def parse_color(word):
+def role_color(word):
     w = word.lower().lstrip("#")
     if w in COLOR_NAMES:
         return COLOR_NAMES[w]
@@ -7081,11 +7097,11 @@ def parse_color(word):
     return None
 
 
-@c_group.command(name="r", aliases=["role"], help="Create a role: .c r role name color (white, red, #ff8800 ...)")
+@c_group.command(name="r", aliases=["role"], help="Create a role: .create role <name> <color> (white, red, #ff8800 ...)")
 @commands.has_permissions(manage_roles=True)
 async def c_role(ctx, *, text: str):
     words = text.split()
-    color = parse_color(words[-1]) if len(words) > 1 else None
+    color = role_color(words[-1]) if len(words) > 1 else None
     name = " ".join(words[:-1] if color is not None else words)[:100]
     try:
         role = await ctx.guild.create_role(name=name, color=discord.Color(color or 0),
@@ -7356,18 +7372,18 @@ async def nuke_ping(i: discord.Interaction, user: discord.Member, times: app_com
 # ---------- .sent — every staff command and who can use it ----------
 STAFF_COMMANDS = [
     ("Mod + Admin", [
-        ("to @user 10m reason", "Timeout (mods: max 1 week)"), ("untimeout @user", "Remove timeout"),
+        ("timeout @user 10m reason", "Timeout (mods: max 1 week)"), ("untimeout @user", "Remove timeout"),
         ("warn @user reason", "Warn (mods: 2 a day)"), ("warnlist @user", "See warns"),
-        ("r a @user role / r r @user role", "Add / remove a role"), ("move role > role", "Move everyone to a new role"),
-        ("c r name color", "Create a role"), ("purge 20", "Delete messages"), ("fnick @user name", "Change a nickname"),
+        ("role add @user role / role remove @user role", "Add / remove a role"), ("move role > role", "Move everyone to a new role"),
+        ("create role name color", "Create a role"), ("purge 20", "Delete messages"), ("nick @user name", "Change a nickname"),
         ("note @user text / notes @user", "Private staff notes"), ("vm / vum / vkick @user", "Voice mute, unmute, disconnect"),
         ("timeouts", "Who is timed out now"), ("snipe", "Last deleted message"), ("dm @user text", "DM as the bot"),
         ("say text / poll question", "Speak or poll as the bot"), ("steal emoji name", "Add an emoji to the server"),
         ("setlogs #channel", "Set the log channel"), ("/announce", "Announce as the bot")]),
-    ("Admin only", [("unw @user", "Remove warns"), ("strike @user reason / strike list", "Strikes (3 = owner told)"),
-                    ("uns @user last|first", "Remove a strike")]),
-    ("Owner only", [("b a role user1 user2", "Give one role to many"), ("mode", "Talk through the bot"),
-                    ("setup / load / start", "Backups"), ("tri setting", "Who can use triggers")]),
+    ("Admin only", [("unwarn @user", "Remove warns"), ("strike @user reason / strike list", "Strikes (3 = owner told)"),
+                    ("unstrike @user last|first", "Remove a strike")]),
+    ("Owner only", [("bulk add role user1 user2", "Give one role to many"), ("mode", "Talk through the bot"),
+                    ("setup / load / start", "Backups"), ("triggers setting", "Who can use triggers")]),
 ]
 
 
@@ -7439,19 +7455,19 @@ async def _voice(ctx, member, what):
                    allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.command(name="vm", aliases=["vmute"], help="Server-mute someone in voice: .vm @user")
+@bot.command(name="vm", aliases=["vmute"], help="Server-mute someone in voice: .vmute @user")
 @commands.has_permissions(mute_members=True)
 async def vm(ctx, member: discord.Member):
     await _voice(ctx, member, "mute")
 
 
-@bot.command(name="vum", aliases=["vunmute"], help="Un-mute someone in voice: .vum @user")
+@bot.command(name="vum", aliases=["vunmute"], help="Un-mute someone in voice: .vunmute @user")
 @commands.has_permissions(mute_members=True)
 async def vum(ctx, member: discord.Member):
     await _voice(ctx, member, "unmute")
 
 
-@bot.command(name="vkick", aliases=["vk", "disconnect"], help="Disconnect someone from voice: .vkick @user")
+@bot.command(name="vkick", aliases=["vk", "disconnect"], help="Disconnect someone from voice: .disconnect @user")
 @commands.has_permissions(move_members=True)
 async def vkick(ctx, member: discord.Member):
     await _voice(ctx, member, "kick")
@@ -7490,6 +7506,31 @@ KEEP_COMMANDS = {"to", "untimeout", "warn", "warnlist", "unw", "r", "pfp", "tmsg
 for _c in list(bot.commands):
     if _c.name not in KEEP_COMMANDS:
         bot.remove_command(_c.name)
+# Clear full names. The old short names still work as aliases, so nothing anyone types breaks.
+RENAMED = {"to": "timeout", "unw": "unwarn", "uns": "unstrike", "vm": "vmute", "vum": "vunmute", "vkick": "disconnect",
+           "fnick": "nick", "r": "role", "b": "bulk", "c": "create", "tri": "triggers"}
+_SUB_RENAMED = {("r", "a"): "add", ("r", "r"): "remove", ("b", "a"): "add", ("c", "r"): "role", ("c", "tri"): "trigger"}
+
+
+def _rename(owner, cmd, new):
+    owner.remove_command(cmd.name)
+    cmd.aliases = [cmd.name] + [a for a in cmd.aliases if a != new]
+    cmd.name = new
+    owner.add_command(cmd)
+
+
+for (_p, _s), _new in _SUB_RENAMED.items():
+    _grp = bot.get_command(_p)
+    _rename(_grp, _grp.get_command(_s), _new)
+for _old, _new in RENAMED.items():
+    _rename(bot, bot.get_command(_old), _new)
+for _c in bot.commands:          # commands without a category were missing from .help
+    _c.extras.setdefault("cat", "moderation")
+    if _c.extras["cat"] is None:
+        _c.extras["cat"] = "moderation"
+for _k in [k for k in CAT_LABELS if not any(c.extras.get("cat") == k for c in bot.commands)]:
+    del CAT_LABELS[_k]            # economy / levels etc. no longer exist: hide them from help and the dashboard
+
 for _c in list(bot.tree.get_commands()):
     if _c.name not in ("dashboard", "help", "announce", "sent", "ytlink", "nuke"):    # anti-nuke / anti-raid / setup live in the dashboard only
         bot.tree.remove_command(_c.name)
